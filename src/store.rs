@@ -22,7 +22,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::watch;
 
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
+
+/// Notification levels a member can choose for a channel.
+pub const NOTIFY_LEVELS: [&str; 3] = ["default", "all", "mute"];
 /// Push subscriptions kept per user (browsers and devices); the oldest go.
 pub const MAX_PUSH_SUBS: i64 = 10;
 pub const MAX_BODY_CHARS: usize = 8000;
@@ -1179,6 +1182,32 @@ impl Store {
         Ok(pos)
     }
 
+    /// Sets how the actor is notified of messages in a channel: `default`,
+    /// `all` or `mute` (see `queue_push`). The actor's other devices get a
+    /// `read_updated` event, which carries the level.
+    pub fn set_notify(&self, actor: &User, channel_id: i64, level: &str) -> Result<Value> {
+        if !NOTIFY_LEVELS.contains(&level) {
+            return Err(Error::Invalid("notify: default, all or mute".into()));
+        }
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        channel_kind(&tx, channel_id)?;
+        if !is_member(&tx, channel_id, actor.id)? {
+            return Err(Error::NotFound);
+        }
+        let changed = tx.execute(
+            "UPDATE members SET notify = ?1 WHERE channel_id = ?2 AND user_id = ?3 AND notify != ?1",
+            params![level, channel_id, actor.id],
+        )?;
+        let pos = read_position(&tx, channel_id, actor.id)?;
+        if changed == 0 {
+            return Ok(pos);
+        }
+        let seq = emit(&tx, "read_updated", None, Some(actor.id), false, &pos)?;
+        self.committed(tx, Some(seq))?;
+        Ok(pos)
+    }
+
     // ---- files ----
 
     /// Records an upload already written under `key`, owned by the actor and
@@ -1473,7 +1502,7 @@ impl Store {
             ch["member"] = json!(member);
             if member {
                 let pos = read_position(&c, id, actor.id)?;
-                for k in ["last_read", "unread", "mentions"] {
+                for k in ["last_read", "unread", "mentions", "notify"] {
                     ch[k] = pos[k].clone();
                 }
             }
@@ -1997,6 +2026,16 @@ fn migrate(c: &Connection) -> Result<()> {
         // Calls in direct messages.
         c.execute_batch(calls::SCHEMA_V15)?;
     }
+    if v < 16 {
+        // Per-channel notification level (`set_notify`).
+        c.execute_batch(
+            "BEGIN;
+            ALTER TABLE members ADD COLUMN notify TEXT NOT NULL DEFAULT 'default'
+                CHECK (notify IN ('default', 'all', 'mute'));
+            UPDATE meta SET value = '16' WHERE key = 'schema_version';
+            COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -2193,9 +2232,11 @@ pub fn parse_mentions(body: &str) -> (Vec<String>, bool) {
 
 /// Records which channel members a message mentions (people outside the
 /// channel cannot see it, so mentioning them does nothing).
-/// Queues notifications for a new message: to members with a subscription
-/// who are in a DM, are mentioned (by name or @channel), or wrote the thread
-/// it replies to. The worker skips those who have the chat open.
+/// Queues notifications for a new message, to members with a subscription,
+/// by their level for the channel: `all` gets every message; `default` gets
+/// DMs, mentions (by name or @channel) and replies to threads they started;
+/// `mute` gets only mentions by name. The worker skips those who have the
+/// chat open.
 fn queue_push(
     c: &Connection,
     message_id: i64,
@@ -2209,10 +2250,12 @@ fn queue_push(
          SELECT m.user_id, ?1, ?2 FROM members m JOIN users u ON u.id = m.user_id
          WHERE m.channel_id = ?3 AND m.user_id != ?4 AND u.disabled = 0
            AND EXISTS (SELECT 1 FROM push_subs p WHERE p.user_id = m.user_id)
-           AND ((SELECT kind FROM channels WHERE id = ?3) = 'dm'
-                OR ?5
+           AND (m.notify = 'all'
                 OR EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = ?1 AND x.user_id = m.user_id)
-                OR m.user_id = (SELECT user_id FROM messages WHERE id = ?6))",
+                OR (m.notify = 'default'
+                    AND ((SELECT kind FROM channels WHERE id = ?3) = 'dm'
+                         OR ?5
+                         OR m.user_id = (SELECT user_id FROM messages WHERE id = ?6))))",
         params![message_id, now(), channel_id, author, mention_all, thread_root],
     )?;
     Ok(())
@@ -2287,10 +2330,10 @@ fn set_mentions(c: &Connection, message_id: i64, channel_id: i64, names: &[Strin
 /// The reader's position in a channel and what is unread after it: top-level
 /// messages from others, and messages (replies included) that mention them.
 fn read_position(c: &Connection, channel_id: i64, user_id: i64) -> Result<Value> {
-    let last_read: i64 = c.query_row(
-        "SELECT last_read FROM members WHERE channel_id = ?1 AND user_id = ?2",
+    let (last_read, notify): (i64, String) = c.query_row(
+        "SELECT last_read, notify FROM members WHERE channel_id = ?1 AND user_id = ?2",
         params![channel_id, user_id],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let (unread, mentions): (i64, i64) = c.query_row(
         "SELECT
@@ -2303,7 +2346,8 @@ fn read_position(c: &Connection, channel_id: i64, user_id: i64) -> Result<Value>
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     Ok(
-        json!({"channel_id": channel_id, "last_read": last_read, "unread": unread, "mentions": mentions}),
+        json!({"channel_id": channel_id, "last_read": last_read, "unread": unread, "mentions": mentions,
+               "notify": notify}),
     )
 }
 

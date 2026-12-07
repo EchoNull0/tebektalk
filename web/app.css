@@ -20,6 +20,8 @@ a.button { display: block; text-align: center; padding: .45em .8em; border: 1px 
 #sidebar li a:hover { background: #2e333d; }
 #sidebar li a.current { background: #2d5fd3; color: #fff; }
 #sidebar li a.unread { font-weight: 700; color: #fff; }
+#sidebar li a.muted { opacity: .55; }
+#channel-notify { margin-left: .5em; font-size: .85em; }
 #sidebar form { display: grid; gap: .3em; margin: .3em 0; }
 #sidebar input, #sidebar select { width: 100%; }
 #sidebar .inline { font-size: .9em; }

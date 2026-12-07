@@ -270,7 +270,9 @@ function apply(ev) {
       const ch = S.channels.get(d.channel_id);
       if (!ch) break;
       Object.assign(ch, { last_read: d.last_read, unread: d.unread, mentions: d.mentions });
+      if (d.notify) ch.notify = d.notify;
       renderSidebar();
+      if (ch.id === S.current) renderHeader();
       break;
     }
     case "channel_created":
@@ -337,7 +339,9 @@ function fillList(ul, chans) {
   ul.replaceChildren(...chans.map((c) => {
     const a = el("a", { href: `#c${c.id}`, "data-channel": String(c.id), text: channelTitle(c) });
     if (c.id === S.current) a.classList.add("current");
-    if (c.unread > 0 || c.mentions > 0) a.classList.add("unread");
+    // Muted: unread messages do not stand out, mentions still do.
+    if (c.notify === "mute") a.classList.add("muted");
+    if ((c.unread > 0 && c.notify !== "mute") || c.mentions > 0) a.classList.add("unread");
     if (c.mentions > 0) a.append(el("span", { class: "badge", text: String(c.mentions), "aria-label": "mentions" }));
     a.addEventListener("click", (e) => { e.preventDefault(); openChannel(c.id); });
     return el("li", {}, a);
@@ -387,8 +391,27 @@ function renderHeader() {
   $("channel-members").textContent = ch ? `${ch.members.length} member${ch.members.length === 1 ? "" : "s"}` : "";
   $("composer").hidden = !ch || !ch.member;
   $("join-bar").hidden = !ch || ch.member || ch.kind !== "public";
+  $("channel-notify").hidden = !ch || !ch.member;
+  if (ch && ch.member) {
+    $("channel-notify").value = ch.notify || "default";
+    $("channel-notify").options[0].textContent =
+      ch.kind === "dm" ? "🔔 Default (every message)" : "🔔 Default (mentions and replies)";
+  }
   if (window.Call) window.Call.header(ch);
 }
+
+$("channel-notify").addEventListener("change", async () => {
+  const id = S.current;
+  const ch = S.channels.get(id);
+  if (!ch) return;
+  const level = $("channel-notify").value;
+  try {
+    const pos = await api("POST", `/api/channels/${id}/notify`, { notify: level });
+    ch.notify = pos.notify;
+  } catch (_) { /* the header below shows what the server has */ }
+  renderSidebar();
+  if (id === S.current) renderHeader();
+});
 
 async function openChannel(id) {
   if (window.Secret) window.Secret.close();

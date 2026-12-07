@@ -61,6 +61,11 @@
   </nav>
   <section id="channel">
     <header><h1 id="channel-title"></h1><span id="channel-members"></span>
+      <select id="channel-notify" aria-label="Notifications for this chat" hidden>
+        <option value="default">🔔 Default</option>
+        <option value="all">🔔 Every message</option>
+        <option value="mute">🔕 Muted</option>
+      </select>
       <button id="call-audio" type="button" class="link" hidden aria-label="Voice call">📞</button>
       <button id="call-video" type="button" class="link" hidden aria-label="Video call">📹</button>
       <form id="search-form" role="search"><input id="search-input" type="search" placeholder="Search" aria-label="Search messages" maxlength="200"></form></header>

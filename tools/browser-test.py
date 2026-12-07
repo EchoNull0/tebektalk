@@ -7,7 +7,7 @@ Needs playwright with chromium installed. Two people (two browser contexts)
 use the client at once; the server is restarted in the middle to check that
 the client reconnects and catches up.
 """
-import base64, json, os, shutil, subprocess, sys, time, urllib.error, urllib.request
+import base64, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -283,6 +283,15 @@ try:
         b3.wait_for_timeout(500)
         check("the read position is kept on the server (another device sees it read)",
               b3_general.locator(".badge").count() == 0 and "unread" not in (b3_general.get_attribute("class") or ""))
+
+        # muting general on one device shows on ben's other device, live
+        expect(b.locator("#channel-notify")).to_be_visible(timeout=T)
+        b.select_option("#channel-notify", "mute")
+        expect(b_general).to_have_class(re.compile(r"\bmuted\b"), timeout=T)
+        expect(b3_general).to_have_class(re.compile(r"\bmuted\b"), timeout=T)
+        check("muting a channel is kept on the server and reaches the other device", True)
+        b.select_option("#channel-notify", "default")
+        expect(b3_general).not_to_have_class(re.compile(r"\bmuted\b"), timeout=T)
         b3.context.close()
 
         # thread: ben replies; ana sees the reply count and the reply live

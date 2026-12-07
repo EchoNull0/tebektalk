@@ -330,6 +330,12 @@ impl Api {
                     .mark_read(&user, parse_id(id), mid)
                     .map(|p| (200, p))
             }
+            (["api", "channels", id, "notify"], "POST") => {
+                let level = body["notify"].as_str().unwrap_or("");
+                self.store
+                    .set_notify(&user, parse_id(id), level)
+                    .map(|p| (200, p))
+            }
             (["api", "push"], "GET") => match self.push.get() {
                 Some(p) => self.store.push_sub_count(&user).map(|n| {
                     (

@@ -470,3 +470,100 @@ fn deleted_or_unreadable_messages_are_not_sent() {
     assert_eq!(store.push_sub_count(&bob).unwrap(), 0);
     assert_eq!(store.push_sub_count(&alice).unwrap(), 1);
 }
+
+#[test]
+fn notification_level_per_channel() {
+    let store = Store::open_in_memory().unwrap();
+    let (_, a) = user(&store, "alice", "");
+    let (_, b) = user(&store, "bob", "");
+    let alice = store.user(a).unwrap();
+    let bob = store.user(b).unwrap();
+    let sub = Browser::new(9, "https://fcm.googleapis.com/fcm/send/x".into()).json();
+    store
+        .add_push_sub(
+            &bob,
+            sub["endpoint"].as_str().unwrap(),
+            sub["keys"]["p256dh"].as_str().unwrap(),
+            sub["keys"]["auth"].as_str().unwrap(),
+        )
+        .unwrap();
+    let texts = |store: &Store| -> Vec<String> {
+        store
+            .take_push_batch(50)
+            .unwrap()
+            .into_iter()
+            .filter_map(|j| match j.note {
+                tebektalk::store::PushNote::Message { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    };
+    let cid = store.create_channel(&alice, "dev", false).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    store.join_channel(&bob, cid).unwrap();
+    let (root, _) = store.post_message(&bob, cid, "bob's thread", None).unwrap();
+    let root = root["id"].as_i64().unwrap();
+    let dm = store.open_dm(&alice, &[b]).unwrap()["id"].as_i64().unwrap();
+    let post_all = |store: &Store| {
+        store.post_message(&alice, cid, "plain", None).unwrap();
+        store.post_message(&alice, cid, "@bob named", None).unwrap();
+        store
+            .post_message(&alice, cid, "@channel all", None)
+            .unwrap();
+        store
+            .post(&alice, cid, Some(root), "reply", None, &[])
+            .unwrap();
+        store.post_message(&alice, dm, "direct", None).unwrap();
+    };
+
+    // Default: everything but plain channel messages.
+    let pos = store.state(&bob).unwrap();
+    let ch = pos["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == cid)
+        .unwrap();
+    assert_eq!(ch["notify"], "default");
+    post_all(&store);
+    assert_eq!(
+        texts(&store),
+        ["@bob named", "@channel all", "reply", "direct"]
+    );
+
+    // All in the channel; mute in the DM: only a mention by name gets through.
+    assert_eq!(store.set_notify(&bob, cid, "all").unwrap()["notify"], "all");
+    assert_eq!(
+        store.set_notify(&bob, dm, "mute").unwrap()["notify"],
+        "mute"
+    );
+    post_all(&store);
+    assert_eq!(
+        texts(&store),
+        ["plain", "@bob named", "@channel all", "reply"]
+    );
+    store
+        .post_message(&alice, dm, "@bob in the dm", None)
+        .unwrap();
+    assert_eq!(texts(&store), ["@bob in the dm"]);
+
+    // Muted channel: @channel and thread replies are quiet, the name is not.
+    store.set_notify(&bob, cid, "mute").unwrap();
+    post_all(&store);
+    assert_eq!(texts(&store), ["@bob named"]);
+
+    // Only members, only known levels; the level stays with the member.
+    let (_, c) = user(&store, "carol", "");
+    let carol = store.user(c).unwrap();
+    assert!(store.set_notify(&carol, cid, "all").is_err());
+    assert!(store.set_notify(&bob, cid, "loud").is_err());
+    let ch = store.state(&bob).unwrap()["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == cid)
+        .unwrap()
+        .clone();
+    assert_eq!(ch["notify"], "mute");
+}

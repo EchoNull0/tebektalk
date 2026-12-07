@@ -159,7 +159,12 @@ e-mail, else by user name. Or give one a password:
   "Sign out"); phones get them from the browser, or from the site added to the
   home screen (iOS 16.4+ only that way). A notification is sent for a direct
   message, a mention (`@name`, `@channel`), or a reply in a thread you
-  started, and only when you have no chat open anywhere. The payload is
+  started, and only when you have no chat open anywhere. Each person can
+  change this per chat (the bell next to the chat title): every message, or
+  muted, where only a mention by name gets through (not `@channel`, not
+  thread replies) and unread messages are dimmed in the list. Calls still
+  ring in a muted DM. API: `POST /api/channels/ID/notify`
+  `{"notify": "default"|"all"|"mute"}`. The payload is
   encrypted for the browser, so the browser vendor's push service (Google,
   Mozilla, Apple, Microsoft) sees only ciphertext; with `--push-preview off`
   it does not even carry the sender or text, just "new message". The
