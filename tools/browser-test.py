@@ -148,7 +148,10 @@ try:
         errors = []
         for p in (a, b):
             p.on("pageerror", lambda e: errors.append(str(e)))
-            p.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+            # MediaPipe's runtime logs its progress (INFO, warnings) as
+            # console errors; those are not the client's.
+            p.on("console", lambda m: errors.append(m.text)
+                 if m.type == "error" and "/avatar-kit/" not in (m.location or {}).get("url", "") else None)
 
         sign_in(a, "ana", "wrong-password")
         expect(a.locator("#login-error")).to_have_text("wrong name or password", timeout=T)
@@ -657,8 +660,9 @@ try:
         r.add_header("content-type", "application/json")
         check("an admin changes their own password", urllib.request.urlopen(r, timeout=5).status == 200)
 
-        check("no script errors: " + "; ".join(errors[:3]),
-              not [e for e in errors if "401" not in e and "400" not in e and "Failed to load resource" not in e and "WebSocket" not in e])
+        unexpected = [e for e in errors if "401" not in e and "400" not in e
+                      and "Failed to load resource" not in e and "WebSocket" not in e]
+        check("no script errors: " + "; ".join(unexpected[:5]), not unexpected)
         browser.close()
 except Exception as e:
     import traceback
