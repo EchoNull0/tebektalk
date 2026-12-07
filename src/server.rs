@@ -37,6 +37,8 @@ type Feed = tokio::sync::broadcast::Sender<Arc<Vec<FeedEvent>>>;
 pub struct App {
     pub api: Api,
     feed: std::sync::OnceLock<Feed>,
+    /// Avatar face tracking for browsers, when the server has the kit.
+    pub avatar_kit: std::sync::OnceLock<crate::avatar_kit::Kit>,
 }
 
 impl App {
@@ -51,6 +53,7 @@ impl App {
                 push: std::sync::OnceLock::new(),
             },
             feed: std::sync::OnceLock::new(),
+            avatar_kit: std::sync::OnceLock::new(),
         })
     }
     fn store(&self) -> &Arc<Store> {
@@ -290,9 +293,21 @@ async fn respond(
         client_ip: peer,
     };
     if request_base.method == "GET"
-        && let Some(r) = crate::web::asset(&request_base.path)
+        && let Some(r) = crate::web::asset(&request_base.path, app.avatar_kit.get().is_some())
     {
         return Ok(build(r));
+    }
+    if request_base.method == "GET"
+        && let Some(kit) = app.avatar_kit.get()
+        && let Some((ctype, body)) = kit.get(&request_base.path)
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", ctype)
+            .header("cache-control", "max-age=86400")
+            .header("x-content-type-options", "nosniff")
+            .body(full(body))
+            .unwrap_or_else(|_| build(Response::error(500, "internal error"))));
     }
     if request_base.method == "GET"
         && let Some(r) = crate::web::widget_asset(

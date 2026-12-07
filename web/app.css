@@ -128,3 +128,5 @@ mark { background: #ffe9a8; color: inherit; border-radius: 2px; }
   #thread, #search, #admin { position: fixed; inset: 0; background: #fff; z-index: 2; }
   #search-input { width: 8em; }
 }
+/* Our own avatar as in a mirror, like our own camera picture. */
+#call-self-avatar { transform: scaleX(-1); }

@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod avatar_kit;
 pub mod files;
 pub mod http_client;
 pub mod import;

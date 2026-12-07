@@ -8,6 +8,7 @@ const USAGE: &str = "usage:
                   [--tls-cert FILE --tls-key FILE [--redirect-http ADDR] | --behind-tls-proxy]
                       (without either, only a loopback --listen address is allowed)
                   [--stun UDP-ADDR] [--ice-servers JSON]
+                  [--avatar-kit DIR]   (face tracking for avatars; tools/fetch-avatar-kit.sh)
                   [--inquiry-email TO --inquiry-from FROM [--inquiry-scenario FILE]
                    [--widget-origins ORIGINS]]   (SMTP server in TEBEKTALK_SMTP)
                   [--oidc-issuer URL --oidc-client-id ID --public-url URL [--oidc-label TEXT]]
@@ -206,7 +207,11 @@ fn rtc_config(args: &[String]) -> (serde_json::Value, Option<String>) {
             .port()
     });
     (
-        serde_json::json!({"ice_servers": ice, "stun_port": port}),
+        serde_json::json!({
+            "ice_servers": ice,
+            "stun_port": port,
+            "avatar_kit": opt(args, "--avatar-kit").is_some(),
+        }),
         stun,
     )
 }
@@ -356,6 +361,11 @@ fn main() {
             let listen = opt(&args, "--listen").unwrap_or_else(|| "127.0.0.1:8080".into());
             let tls_files = tls_options(&args, &listen);
             let app = tebektalk::server::App::new(store.clone());
+            if let Some(dir) = opt(&args, "--avatar-kit") {
+                let kit = tebektalk::avatar_kit::Kit::load(std::path::Path::new(&dir))
+                    .unwrap_or_else(|e| die(&format!("--avatar-kit: {e}")));
+                let _ = app.avatar_kit.set(kit);
+            }
             let mailer = setup_inquiries(&args, &app);
             setup_oidc(&args, &app);
             let push = setup_push(&args, &app, &store);

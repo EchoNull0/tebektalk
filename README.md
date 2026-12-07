@@ -180,6 +180,15 @@ e-mail, else by user name. Or give one a password:
   relay is needed (`--ice-servers`). API: `POST /api/calls`
   (`channel_id`, `video`), `/api/calls/ID/join`, `/leave`, `/decline`,
   `/signal`; `call_updated` events and `call_signal` frames.
+- Avatar mode in calls: the others see a drawn face instead of your camera
+  picture, and no video leaves the browser; a few numbers go straight to
+  each peer over a WebRTC data channel. The mouth follows your voice. To
+  follow the face too (head tilt and turn, blinks, smile), give the server
+  the face-tracking kit: `tools/fetch-avatar-kit.sh /srv/tebektalk-avatar`
+  (MediaPipe's face landmarker, Apache-2.0, about 19 MB, checked against
+  fixed SHA-256 sums) and `serve --avatar-kit /srv/tebektalk-avatar`. The
+  tracking runs in each browser; pages are then allowed to run WebAssembly
+  (`'wasm-unsafe-eval'` in the CSP, still no JavaScript `eval`).
 - Secret chats (one-to-one, end-to-end encrypted, like Telegram's secret
   chats): between two devices, with the Signal protocol's design (X3DH,
   then a Double Ratchet) on WebCrypto P-256 (`web/e2ee.js`). The server

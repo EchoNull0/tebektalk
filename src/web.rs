@@ -19,6 +19,13 @@ const MANIFEST: &str = include_str!("../web/manifest.webmanifest");
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
 connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
+/// The same, but WebAssembly may be compiled: only when the server has the
+/// avatar face-tracking kit. (`'wasm-unsafe-eval'` allows WebAssembly, not
+/// JavaScript `eval`.)
+const CSP_WASM: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; \
+img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; \
+frame-ancestors 'none'";
+
 const WIDGET_HTML: &str = include_str!("../web/widget.html");
 const WIDGET_JS: &str = include_str!("../web/widget.js");
 const WIDGET_CSS: &str = include_str!("../web/widget.css");
@@ -64,7 +71,8 @@ pub fn widget_asset(path: &str, origins: Option<&[String]>) -> Option<Response> 
     })
 }
 
-pub fn asset(path: &str) -> Option<Response> {
+/// `wasm`: the avatar face-tracking kit is served, so pages may run it.
+pub fn asset(path: &str, wasm: bool) -> Option<Response> {
     let (body, ctype, cache) = match path {
         "/" | "/index.html" => (INDEX, "text/html; charset=utf-8", "no-cache"),
         "/app.js" => (APP_JS, "text/javascript; charset=utf-8", "no-cache"),
@@ -88,7 +96,10 @@ pub fn asset(path: &str) -> Option<Response> {
         headers: vec![
             ("content-type".into(), ctype.into()),
             ("cache-control".into(), cache.into()),
-            ("content-security-policy".into(), CSP.into()),
+            (
+                "content-security-policy".into(),
+                if wasm { CSP_WASM } else { CSP }.into(),
+            ),
             ("x-content-type-options".into(), "nosniff".into()),
             ("referrer-policy".into(), "no-referrer".into()),
             ("x-frame-options".into(), "DENY".into()),
@@ -102,4 +113,22 @@ pub fn asset(path: &str) -> Option<Response> {
         ],
         body: body.into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn webassembly_only_with_the_avatar_kit() {
+        let csp = |wasm| {
+            let r = super::asset("/", wasm).unwrap();
+            r.headers
+                .into_iter()
+                .find(|(k, _)| k == "content-security-policy")
+                .unwrap()
+                .1
+        };
+        assert!(!csp(false).contains("wasm"));
+        assert!(csp(true).contains("script-src 'self' 'wasm-unsafe-eval';"));
+        assert!(!csp(true).contains(" 'unsafe-eval'"));
+    }
 }

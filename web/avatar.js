@@ -4,9 +4,10 @@
 // times a second, over a WebRTC data channel straight to each peer. The
 // server never sees them.
 //
-// This first version moves the mouth with your voice (microphone level).
-// Following the face itself (camera landmarks, worked out in the browser)
-// can come later and send more numbers on the same channel.
+// When the server has the face-tracking kit (serve --avatar-kit), the face
+// is followed in this browser (MediaPipe's face landmarker on the camera
+// picture): head tilt and turn, blinks, mouth and smile. Without it, or
+// while no face is seen, the mouth moves with your voice (microphone level).
 "use strict";
 (function () {
   const A = {
@@ -18,37 +19,183 @@
     timer: 0,
     frame: 0,
     hooks: null, // from call.js: { peers(), local(), tile(id) }
+    face: null, // what is sent and drawn for us: see clean()
   };
   const SEND_MS = 66;
 
+  // Face tracking: loaded on first use and kept for later calls.
+  const K = {
+    state: "off", // off | none (no kit on the server) | loading | ready | failed
+    lm: null, // the FaceLandmarker
+    video: null, // our camera, for the tracker only (never shown, never sent)
+    last: 0,
+    seen: null, // the last face found
+    seenAt: 0,
+    frames: 0,
+    forced: null, // for tests: a face to use instead of the camera's
+  };
+  const KIT = "/avatar-kit/";
+
+  const clamp = (v, lo, hi) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : 0);
+  const round = (v) => Math.round(v * 100) / 100;
+
+  /// A face as sent and drawn: mouth m, and when tracked (t), each eye's
+  /// closing (bl: the eye on the picture's left, br: right), smile s, and
+  /// head roll r (radians), turn y and nod p (-1 to 1). All in the camera
+  /// picture's directions; our own preview is mirrored by the page.
+  function clean(d) {
+    const f = { m: clamp(d.m, 0, 1), t: d.t === 1 };
+    if (f.t) {
+      f.bl = clamp(d.bl, 0, 1);
+      f.br = clamp(d.br, 0, 1);
+      f.s = clamp(d.s, 0, 1);
+      f.r = clamp(d.r, -0.6, 0.6);
+      f.y = clamp(d.y, -1, 1);
+      f.p = clamp(d.p, -1, 1);
+    }
+    return f;
+  }
+
+  /// The face landmarker's result for one frame, as a face (or null).
+  /// Landmarks are MediaPipe's face mesh: 33 and 263 the outer eye corners,
+  /// 234 and 454 the sides of the face, 10 the top of the forehead, 152 the
+  /// chin, 1 the tip of the nose.
+  function readFace(r, w, h) {
+    const p = r && r.faceLandmarks && r.faceLandmarks[0];
+    if (!p || p.length < 455 || !(w > 0) || !(h > 0)) return null;
+    const bs = {};
+    const cats = (r.faceBlendshapes && r.faceBlendshapes[0] && r.faceBlendshapes[0].categories) || [];
+    for (const c of cats) bs[c.categoryName] = c.score;
+    const X = (i) => p[i].x * w;
+    const Y = (i) => p[i].y * h;
+    const span = X(454) - X(234);
+    const tall = Y(152) - Y(10);
+    return clean({
+      t: 1,
+      m: (bs.jawOpen || 0) * 1.6,
+      // The blendshapes name the person's own eyes: their right eye is on
+      // the picture's left.
+      bl: bs.eyeBlinkRight || 0,
+      br: bs.eyeBlinkLeft || 0,
+      s: ((bs.mouthSmileLeft || 0) + (bs.mouthSmileRight || 0)) / 2,
+      r: Math.atan2(Y(263) - Y(33), X(263) - X(33)),
+      y: span > 0 ? ((X(1) - X(234)) / span - 0.5) * 2 : 0,
+      p: tall > 0 ? ((Y(1) - Y(10)) / tall - 0.6) * 4 : 0,
+    });
+  }
+
+  async function loadTracker() {
+    if (K.state !== "off") return;
+    if (!(S.rtc && S.rtc.avatar_kit)) { K.state = "none"; return; }
+    K.state = "loading";
+    try {
+      const v = await import(`${KIT}vision_bundle.mjs`);
+      const files = { wasmLoaderPath: `${KIT}vision_wasm_internal.js`, wasmBinaryPath: `${KIT}vision_wasm_internal.wasm` };
+      const opts = (delegate) => ({
+        baseOptions: { modelAssetPath: `${KIT}face_landmarker.task`, delegate },
+        runningMode: "VIDEO",
+        numFaces: 1,
+        outputFaceBlendshapes: true,
+      });
+      try {
+        K.lm = await v.FaceLandmarker.createFromOptions(files, opts("GPU"));
+      } catch (e) {
+        K.lm = await v.FaceLandmarker.createFromOptions(files, opts("CPU"));
+      }
+      K.state = "ready";
+    } catch (e) {
+      console.warn("avatar face tracking is not available:", e);
+      K.state = "failed";
+    }
+  }
+
+  function camera() {
+    const local = A.hooks && A.hooks.local();
+    return local && local.getVideoTracks()[0];
+  }
+
+  function watchCamera() {
+    const cam = camera();
+    if (!cam) return;
+    if (!K.video) {
+      K.video = document.createElement("video");
+      K.video.muted = true;
+      K.video.playsInline = true;
+    }
+    if (!K.video.srcObject || K.video.srcObject.getVideoTracks()[0] !== cam) {
+      K.video.srcObject = new MediaStream([cam]);
+      K.video.play().catch(() => {});
+    }
+  }
+
+  function unwatchCamera() {
+    if (K.video) { K.video.pause(); K.video.srcObject = null; }
+  }
+
+  /// The face in the camera now, or null.
+  function track() {
+    if (K.forced) return K.forced;
+    const cam = camera();
+    if (K.state !== "ready" || !K.video || !cam || !cam.enabled || K.video.readyState < 2) return null;
+    const now = performance.now();
+    if (now <= K.last) return null;
+    K.last = now;
+    let r;
+    try { r = K.lm.detectForVideo(K.video, now); } catch (e) { return null; }
+    K.frames += 1;
+    return readFace(r, K.video.videoWidth, K.video.videoHeight);
+  }
+
   const hue = (id) => (id * 137) % 360;
 
-  function draw(canvas, id, mouth, t) {
+  function draw(canvas, id, face, t) {
     const w = canvas.clientWidth || 320;
     const h = canvas.clientHeight || 240;
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     const g = canvas.getContext("2d");
     g.fillStyle = "#1b2027";
     g.fillRect(0, 0, w, h);
+    const f = face || { m: 0, t: false };
     const r = Math.min(w, h) * 0.32;
-    const cx = w / 2;
-    const cy = h / 2 + Math.sin(t / 700 + id) * r * 0.03;
+    g.save();
+    if (f.t) {
+      g.translate(w / 2 + f.y * r * 0.15, h / 2 + f.p * r * 0.1);
+      g.rotate(f.r);
+    } else {
+      g.translate(w / 2, h / 2 + Math.sin(t / 700 + id) * r * 0.03);
+    }
     g.fillStyle = `hsl(${hue(id)} 55% 62%)`;
     g.beginPath();
-    g.arc(cx, cy, r, 0, Math.PI * 2);
+    g.arc(0, 0, r, 0, Math.PI * 2);
     g.fill();
-    // Eyes, blinking now and then (not all at the same moment).
-    const blink = (t + id * 1300) % 4200 < 130 ? 0.12 : 1;
+    // The features move with the turn of the head, further than the head.
+    const fx = f.t ? f.y * r * 0.3 : 0;
+    const fy = f.t ? f.p * r * 0.2 : 0;
     g.fillStyle = "#1b2027";
-    for (const dx of [-0.35, 0.35]) {
+    // Eyes: closed as tracked, or blinking now and then (not all at the
+    // same moment).
+    const timer = (t + id * 1300) % 4200 < 130 ? 0.12 : 1;
+    for (const [dx, shut] of [[-0.35, f.bl], [0.35, f.br]]) {
+      const open = f.t ? Math.max(0.12, 1 - shut) : timer;
       g.beginPath();
-      g.ellipse(cx + dx * r, cy - 0.2 * r, 0.09 * r, 0.12 * r * blink, 0, 0, Math.PI * 2);
+      g.ellipse(fx + dx * r, fy - 0.2 * r, 0.09 * r, 0.12 * r * open, 0, 0, Math.PI * 2);
       g.fill();
     }
-    const open = Math.max(0.03, Math.min(1, mouth));
-    g.beginPath();
-    g.ellipse(cx, cy + 0.38 * r, 0.28 * r, open * 0.3 * r, 0, 0, Math.PI * 2);
-    g.fill();
+    const open = Math.max(0.03, Math.min(1, f.m));
+    const smile = f.t ? f.s : 0;
+    if (smile > 0.3 && open < 0.15) {
+      g.strokeStyle = "#1b2027";
+      g.lineWidth = Math.max(2, 0.06 * r);
+      g.lineCap = "round";
+      g.beginPath();
+      g.arc(fx, fy + 0.2 * r, 0.3 * r, Math.PI * 0.2, Math.PI * 0.8);
+      g.stroke();
+    } else {
+      g.beginPath();
+      g.ellipse(fx, fy + 0.38 * r, (0.28 + 0.08 * smile) * r, open * 0.3 * r, 0, 0, Math.PI * 2);
+      g.fill();
+    }
+    g.restore();
   }
 
   /// How loud the microphone is now, as a mouth opening from 0 to 1.
@@ -84,10 +231,27 @@
   }
 
   function tick() {
+    const at = performance.now();
+    const seen = track();
+    if (seen) { K.seen = seen; K.seenAt = at; }
+    const face = K.seen && at - K.seenAt < 500 ? K.seen : null;
     // Quick to open, slower to close, so speech does not flicker.
-    const now = level();
+    const now = face ? face.m : level();
     A.mouth = now > A.mouth ? now : A.mouth * 0.6 + now * 0.4;
-    send({ on: true, m: Math.round(A.mouth * 100) / 100 });
+    if (face) {
+      // Head movements a little smoothed against the tracker's jitter.
+      const was = A.face && A.face.t ? A.face : face;
+      const ease = (k) => was[k] * 0.4 + face[k] * 0.6;
+      A.face = { m: A.mouth, t: true, bl: face.bl, br: face.br, s: ease("s"), r: ease("r"), y: ease("y"), p: ease("p") };
+    } else {
+      A.face = { m: A.mouth, t: false };
+    }
+    const msg = { on: true, m: round(A.mouth) };
+    if (A.face.t) {
+      msg.t = 1;
+      for (const k of ["bl", "br", "s", "r", "y", "p"]) msg[k] = round(A.face[k]);
+    }
+    send(msg);
   }
 
   /// Stops or restarts the camera picture going to a peer. The receiver
@@ -130,12 +294,12 @@
     for (const [id, r] of A.remote) {
       if (!r.on || !r.canvas) continue;
       // No word for a while (a dropped connection): close the mouth.
-      draw(r.canvas, id, t - r.at > 1000 ? 0 : r.m, t);
+      draw(r.canvas, id, t - r.at > 1000 ? { m: 0, t: false } : r.face, t);
       any = true;
     }
     const self = $("call-self-avatar");
     if (A.on) {
-      draw(self, S.me.id, A.mouth, t);
+      draw(self, S.me.id, A.face, t);
       any = true;
     }
     if (any) A.frame = requestAnimationFrame(animate);
@@ -164,10 +328,11 @@
         let d;
         try { d = JSON.parse(ev.data); } catch (e) { return; }
         if (typeof d !== "object" || !d) return;
-        const r = A.remote.get(id) || { on: false, m: 0, max: 0, at: 0, canvas: null };
+        const r = A.remote.get(id) || { on: false, m: 0, max: 0, at: 0, canvas: null, face: null };
         const was = r.on;
         r.on = d.on === true;
-        r.m = Number.isFinite(d.m) ? Math.min(1, Math.max(0, d.m)) : 0;
+        r.face = clean(d);
+        r.m = r.face.m;
         r.max = Math.max(r.max, r.m);
         r.at = performance.now();
         A.remote.set(id, r);
@@ -190,6 +355,8 @@
       A.on = !A.on;
       if (A.on) {
         listen(local);
+        loadTracker().then(() => { if (A.on) watchCamera(); });
+        watchCamera();
         videoOutAll(false);
         A.timer = setInterval(tick, SEND_MS);
         wake();
@@ -197,6 +364,8 @@
         clearInterval(A.timer);
         A.timer = 0;
         A.mouth = 0;
+        A.face = null;
+        unwatchCamera();
         send({ on: false });
         videoOutAll(true);
       }
@@ -209,6 +378,9 @@
       A.timer = 0;
       A.on = false;
       A.mouth = 0;
+      A.face = null;
+      K.seen = null;
+      unwatchCamera();
       for (const id of [...A.channels.keys()]) this.detach(id);
       if (A.audio) A.audio.ctx.close().catch(() => {});
       A.audio = null;
@@ -218,12 +390,17 @@
     /// For tests.
     state() {
       const remote = {};
-      for (const [id, r] of A.remote) remote[id] = { on: r.on, m: r.m, max: r.max };
+      for (const [id, r] of A.remote) remote[id] = { on: r.on, m: r.m, max: r.max, face: r.face };
       let video = 0;
       for (const p of A.hooks.peers().values()) {
         for (const s of p.pc.getSenders()) if (s.track && s.track.kind === "video") video += 1;
       }
-      return { on: A.on, mouth: A.mouth, remote, videoSending: video };
+      return { on: A.on, mouth: A.mouth, remote, videoSending: video, tracker: K.state, frames: K.frames };
     },
+
+    /// For tests: use this landmarker result (or none, with null) instead
+    /// of the camera's, and the reading of one.
+    feed(result, w, h) { K.forced = result ? readFace(result, w, h) : null; },
+    readFace,
   };
 })();

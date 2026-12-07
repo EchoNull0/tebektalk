@@ -15,8 +15,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
-      - name: end-to-end encryption (web/e2ee.js under Node's WebCrypto)
-        run: node --test tests/e2ee.test.mjs
+      - name: end-to-end encryption (web/e2ee.js under Node's WebCrypto), avatar face reading
+        run: node --test tests/e2ee.test.mjs tests/avatar.test.mjs
   browser:
     runs-on: ubuntu-latest
     steps:
@@ -32,7 +32,8 @@ jobs:
         run: |
           python -m pip install playwright
           python -m playwright install --with-deps chromium
-          python tools/browser-test.py target/release/tebektalk "$RUNNER_TEMP/browser"
+          sh tools/fetch-avatar-kit.sh "$RUNNER_TEMP/avatar-kit"
+          AVATAR_KIT="$RUNNER_TEMP/avatar-kit" python tools/browser-test.py target/release/tebektalk "$RUNNER_TEMP/browser"
   tebekey:
     # Company sign-in against a real OpenID Connect provider: Tebekey, built
     # from its own public repository.

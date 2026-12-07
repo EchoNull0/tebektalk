@@ -12,6 +12,8 @@ import base64, json, os, shutil, subprocess, sys, time, urllib.error, urllib.req
 from playwright.sync_api import expect, sync_playwright
 
 binary, work = sys.argv[1], sys.argv[2]
+# The avatar face-tracking kit (tools/fetch-avatar-kit.sh), when given.
+AVATAR_KIT = os.environ.get("AVATAR_KIT")
 PORT = 18384
 STUN_PORT = 18478
 SITE_PORT = 18500
@@ -86,7 +88,8 @@ def serve():
     p = subprocess.Popen([binary, "serve", "--data", work, "--listen", f"127.0.0.1:{PORT}",
                           "--stun", f"127.0.0.1:{STUN_PORT}",
                           "--inquiry-email", "sales@example.com", "--inquiry-from", "noreply@example.com",
-                          "--widget-origins", SITE],
+                          "--widget-origins", SITE,
+                          *(["--avatar-kit", AVATAR_KIT] if AVATAR_KIT else [])],
                          env=dict(os.environ, TEBEKTALK_SMTP=f"smtp://127.0.0.1:{SMTP_PORT}"),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(100):
@@ -497,6 +500,33 @@ try:
         check("avatar mode: no camera sent, the avatar moves for the other side",
               b.locator(f"{tile} canvas.avatar").is_visible() and b.locator(f"{tile} video").is_hidden()
               and a.locator("#call-self-avatar").is_visible())
+        if AVATAR_KIT:
+            # The tracker runs on the camera here (the fake camera shows no
+            # face, so the voice still moves the mouth), under the page's CSP.
+            csp = urllib.request.urlopen(BASE + "/").headers["content-security-policy"]
+            poll(a, "Avatar.state().tracker === 'ready' && Avatar.state().frames > 3", 60000)
+            check("face tracking loads from the server's kit and reads camera frames",
+                  "'wasm-unsafe-eval'" in csp)
+        else:
+            check("without the kit, no face tracking (voice only) and no WebAssembly allowed",
+                  a.evaluate("Avatar.state().tracker") == "none"
+                  and "wasm" not in urllib.request.urlopen(BASE + "/").headers["content-security-policy"])
+        # A tracked face (as the landmarker would report it): head tilted,
+        # the person's left eye shut, smiling. Ben's side follows.
+        a.evaluate("""() => {
+          const p = Array.from({ length: 478 }, () => ({ x: 0.5, y: 0.5, z: 0 }));
+          const at = (i, x, y) => { p[i] = { x, y, z: 0 }; };
+          at(33, 0.4, 0.4); at(263, 0.6, 0.5); at(234, 0.3, 0.5); at(454, 0.7, 0.5);
+          at(10, 0.5, 0.2); at(152, 0.5, 0.8); at(1, 0.5, 0.56);
+          const shapes = { eyeBlinkLeft: 0.95, mouthSmileLeft: 0.7, mouthSmileRight: 0.7 };
+          Avatar.feed({ faceLandmarks: [p], faceBlendshapes: [{ categories:
+            Object.entries(shapes).map(([categoryName, score]) => ({ categoryName, score })) }] }, 640, 480);
+        }""")
+        followed = (f"(f => f && f.t && Math.abs(f.r - Math.atan2(48, 128)) < 0.05 && f.br > 0.9 && f.bl < 0.1"
+                    f" && f.s > 0.6)((Avatar.state().remote[{ana_id}] || {{}}).face)")
+        poll(b, followed)
+        check("a tracked face reaches the other side: tilt, blink, smile", True)
+        a.evaluate("Avatar.feed(null)")
         a.click("#call-avatar")
         poll(a, "Avatar.state().videoSending === 1")
         poll(b, f"!Avatar.state().remote[{ana_id}].on")
