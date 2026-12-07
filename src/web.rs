@@ -16,6 +16,21 @@ const VOICE_JS: &str = include_str!("../web/voice.js");
 const THUMB_JS: &str = include_str!("../web/thumb.js");
 const MANIFEST: &str = include_str!("../web/manifest.webmanifest");
 
+/// App and notification icons (drawn by tools/make-icons.py).
+pub fn icon(path: &str) -> Option<&'static [u8]> {
+    Some(match path {
+        "/icons/icon-192.png" => include_bytes!("../web/icons/icon-192.png"),
+        "/icons/icon-512.png" => include_bytes!("../web/icons/icon-512.png"),
+        "/icons/maskable-512.png" => include_bytes!("../web/icons/maskable-512.png"),
+        "/icons/badge-96.png" => include_bytes!("../web/icons/badge-96.png"),
+        // iOS asks for this path itself when the page names none.
+        "/apple-touch-icon.png" | "/icons/apple-touch-icon.png" => {
+            include_bytes!("../web/icons/apple-touch-icon.png")
+        }
+        _ => return None,
+    })
+}
+
 /// No inline scripts or styles anywhere, so the policy can be strict: an
 /// injected `<script>` or `onerror=` in a message would not run even if
 /// rendering had a bug.
@@ -123,6 +138,32 @@ pub fn asset(path: &str, wasm: bool) -> Option<Response> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn icons_are_pngs_of_the_named_size() {
+        for (path, size) in [
+            ("/icons/icon-192.png", 192),
+            ("/icons/icon-512.png", 512),
+            ("/icons/maskable-512.png", 512),
+            ("/icons/badge-96.png", 96),
+            ("/apple-touch-icon.png", 180),
+        ] {
+            let b = super::icon(path).unwrap();
+            assert_eq!(&b[..8], b"\x89PNG\r\n\x1a\n", "{path}");
+            let w = u32::from_be_bytes(b[16..20].try_into().unwrap());
+            let h = u32::from_be_bytes(b[20..24].try_into().unwrap());
+            assert_eq!((w, h), (size, size), "{path}");
+        }
+        assert!(super::icon("/icons/../Cargo.toml").is_none());
+        // Every icon the manifest and service worker name is served.
+        for line in super::MANIFEST.lines().chain(super::SW_JS.lines()) {
+            if let Some(i) = line.find("\"/icons/") {
+                let rest = &line[i + 1..];
+                let path = &rest[..rest.find('"').unwrap()];
+                assert!(super::icon(path).is_some(), "{path}");
+            }
+        }
+    }
+
     #[test]
     fn webassembly_only_with_the_avatar_kit() {
         let csp = |wasm| {

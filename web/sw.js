@@ -10,6 +10,9 @@ self.addEventListener("push", (ev) => {
     body: n.body || "",
     tag: n.tag || "tebektalk",
     renotify: true,
+    icon: "/icons/icon-192.png",
+    // Android's status bar shows only the shape (alpha) of the badge.
+    badge: "/icons/badge-96.png",
     data: { channel_id: n.channel_id || null, secret_chat: n.secret_chat || null },
   }));
 });

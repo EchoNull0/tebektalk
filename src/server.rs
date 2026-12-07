@@ -312,6 +312,17 @@ async fn respond(
         return Ok(build(r));
     }
     if request_base.method == "GET"
+        && let Some(png) = crate::web::icon(&request_base.path)
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "image/png")
+            .header("cache-control", "max-age=86400")
+            .header("x-content-type-options", "nosniff")
+            .body(full(png))
+            .unwrap_or_else(|_| build(Response::error(500, "internal error"))));
+    }
+    if request_base.method == "GET"
         && let Some(kit) = app.avatar_kit.get()
         && let Some((ctype, body)) = kit.get(&request_base.path)
     {
