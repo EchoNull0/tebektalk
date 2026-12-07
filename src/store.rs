@@ -8,7 +8,9 @@
 
 use crate::util::{now, now_ms, random_token, token_hash};
 
+mod import;
 mod secret;
+pub use import::{Import, ImportChannel, ImportMessage, ImportReport, ImportUser, channel_name};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 pub use secret::{MAX_CIPHERTEXT, MAX_DEVICES, MAX_PREKEYS};
 use serde_json::{Value, json};
@@ -17,7 +19,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::watch;
 
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 /// Push subscriptions kept per user (browsers and devices); the oldest go.
 pub const MAX_PUSH_SUBS: i64 = 10;
 pub const MAX_BODY_CHARS: usize = 8000;
@@ -284,13 +286,38 @@ impl Store {
     }
 
     /// The user and their password hash, for sign-in.
+    /// Sets a person's password (and lets an imported person in this way
+    /// instead of by a company sign-in).
+    pub fn set_password(&self, name: &str, password_hash: &str) -> Result<User> {
+        let c = self.lock();
+        let n = c.execute(
+            "UPDATE users SET password_hash = ?1, import_claim = 0 WHERE workspace_id = ?2 AND name = ?3",
+            params![password_hash, WORKSPACE, name],
+        )?;
+        if n == 0 {
+            return Err(Error::NotFound);
+        }
+        let id: i64 = c.query_row(
+            "SELECT id FROM users WHERE workspace_id = ?1 AND name = ?2",
+            params![WORKSPACE, name],
+            |r| r.get(0),
+        )?;
+        get_user(&c, id)
+    }
+
     pub fn user_for_login(&self, name: &str) -> Result<Option<(User, String)>> {
         let c = self.lock();
         Ok(c.query_row(
             "SELECT id, name, display_name, role, password_hash FROM users
              WHERE workspace_id = ?1 AND name = ?2 AND disabled = 0",
             params![WORKSPACE, name],
-            |r| Ok((row_user(r)?, r.get(4)?)),
+            // No password (company sign-in or imported): never matches.
+            |r| {
+                Ok((
+                    row_user(r)?,
+                    r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                ))
+            },
         )
         .optional()?)
     }
@@ -347,6 +374,25 @@ impl Store {
         if let Some(id) = linked {
             // A disabled user stays out (get_user skips them).
             return get_user(&tx, id);
+        }
+        // An imported person (Slack, Mattermost) becomes this account on
+        // their first company sign-in: matched by verified e-mail, else by
+        // user name. Claimed once; afterwards the link decides.
+        let verified = claims["email_verified"].as_bool() == Some(true);
+        let email = claims["email"].as_str().filter(|_| verified);
+        let pname = claims["preferred_username"]
+            .as_str()
+            .map(account_name)
+            .unwrap_or_default();
+        if let Some(id) = import::claimable(&tx, email, &pname)? {
+            tx.execute("UPDATE users SET import_claim = 0 WHERE id = ?1", [id])?;
+            tx.execute(
+                "INSERT INTO oidc_links (issuer, subject, user_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![issuer, sub, id, now()],
+            )?;
+            let user = get_user(&tx, id)?;
+            tx.commit()?;
+            return Ok(user);
         }
         let wanted = [
             claims["preferred_username"].as_str(),
@@ -1862,6 +1908,10 @@ fn migrate(c: &Connection) -> Result<()> {
     if v < 12 {
         // Which device of a person is in use.
         c.execute_batch(secret::SCHEMA_V12)?;
+    }
+    if v < 13 {
+        // Imported people, waiting to be claimed by a company sign-in.
+        c.execute_batch(import::SCHEMA_V13)?;
     }
     Ok(())
 }

@@ -16,7 +16,12 @@ const USAGE: &str = "usage:
   tebektalk bot add NAME [--display-name TEXT] [--data DIR]
       (prints a token for the bot to use as Authorization: Bearer)
   tebektalk user add NAME [--role admin|member|guest] [--display-name TEXT] [--data DIR]
-      (reads the password from standard input)";
+  tebektalk user passwd NAME [--data DIR]
+      (both read the password from standard input)
+  tebektalk import slack EXPORT-DIR [--data DIR]       (the unzipped workspace export)
+  tebektalk import mattermost EXPORT.jsonl [--data DIR] (mmctl export, unzipped)
+      (stop the server first; imported people sign in with the company account,
+       matched by verified e-mail or user name, or get a password with user passwd)";
 
 fn die(msg: &str) -> ! {
     eprintln!("{msg}");
@@ -241,6 +246,20 @@ fn is_loopback(listen: &str) -> bool {
     }
 }
 
+/// A password from standard input (one line), at least 8 characters.
+fn read_password() -> String {
+    let mut password = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut password)
+        .unwrap_or_else(|e| die(&e.to_string()));
+    let password = password.trim_end_matches(['\r', '\n']).to_string();
+    if password.chars().count() < 8 {
+        die("password: at least 8 characters");
+    }
+    password
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -307,21 +326,56 @@ fn main() {
             let role = Role::parse(&opt(&args, "--role").unwrap_or_else(|| "member".into()))
                 .unwrap_or_else(|| die("--role: admin, member or guest"));
             let display = opt(&args, "--display-name").unwrap_or_default();
-            let mut password = String::new();
-            std::io::stdin()
-                .lock()
-                .read_line(&mut password)
-                .unwrap_or_else(|e| die(&e.to_string()));
-            let password = password.trim_end_matches(['\r', '\n']);
-            if password.chars().count() < 8 {
-                die("password: at least 8 characters");
-            }
-            let hash = tebektalk::auth::hash_password(password).unwrap_or_else(|e| die(&e));
+            let password = read_password();
+            let hash = tebektalk::auth::hash_password(&password).unwrap_or_else(|e| die(&e));
             let store = open_store(&args);
             match store.create_user(&name, &display, &hash, role) {
                 Ok(u) => println!("created user {} (id {})", u.name, u.id),
                 Err(e) => die(&format!("{e:?}")),
             }
+        }
+        Some("user") if args.get(1).map(String::as_str) == Some("passwd") => {
+            let name = args.get(2).cloned().unwrap_or_else(|| die(USAGE));
+            let password = read_password();
+            let hash = tebektalk::auth::hash_password(&password).unwrap_or_else(|e| die(&e));
+            let store = open_store(&args);
+            match store.set_password(&name, &hash) {
+                Ok(u) => println!("password set for {} (id {})", u.name, u.id),
+                Err(e) => die(&format!("{name}: {e:?}")),
+            }
+        }
+        Some("import") => {
+            let what = args.get(1).map(String::as_str);
+            let src = args.get(2).map(PathBuf::from).unwrap_or_else(|| die(USAGE));
+            let imp = match what {
+                Some("slack") => tebektalk::import::slack(&src),
+                Some("mattermost") => tebektalk::import::mattermost(&src),
+                _ => die(USAGE),
+            }
+            .unwrap_or_else(|e| die(&format!("cannot read the export: {e}")));
+            eprintln!(
+                "read {} people, {} conversations, {} messages",
+                imp.users.len(),
+                imp.channels.len(),
+                imp.messages.len()
+            );
+            let store = open_store(&args);
+            let r = store
+                .import(&imp)
+                .unwrap_or_else(|e| die(&format!("import failed, nothing written: {e:?}")));
+            // Merge the new search index now, so the first searches are fast.
+            while store.search_merge_step(1024).unwrap_or(false) {}
+            println!(
+                "people: {} new, {} already here; conversations: {} new, {} already here; \
+                 messages: {}; replies whose thread was missing (kept as messages): {}; skipped: {}",
+                r.users_created,
+                r.users_matched,
+                r.channels_created,
+                r.channels_matched,
+                r.messages,
+                r.replies_without_parent,
+                r.skipped
+            );
         }
         Some("bot") if args.get(1).map(String::as_str) == Some("add") => {
             let name = args.get(2).cloned().unwrap_or_else(|| die(USAGE));

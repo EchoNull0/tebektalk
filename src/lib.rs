@@ -6,6 +6,7 @@ pub mod api;
 pub mod auth;
 pub mod files;
 pub mod http_client;
+pub mod import;
 pub mod inquiry;
 pub mod limit;
 pub mod mail;

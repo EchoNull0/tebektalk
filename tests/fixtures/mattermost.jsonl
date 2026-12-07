@@ -1,0 +1,14 @@
+{"type":"version","version":1}
+{"type":"team","team":{"name":"sales","display_name":"Sales","type":"O"}}
+{"type":"team","team":{"name":"dev","display_name":"Dev","type":"O"}}
+{"type":"channel","channel":{"team":"sales","name":"town-square","display_name":"Town Square","type":"O"}}
+{"type":"channel","channel":{"team":"dev","name":"town-square","display_name":"Town Square","type":"O"}}
+{"type":"channel","channel":{"team":"dev","name":"secret-project","display_name":"Secret Project","type":"P"}}
+{"type":"user","user":{"username":"mina","email":"mina@example.com","first_name":"Mina","last_name":"Park","teams":[{"name":"sales","channels":[{"name":"town-square"}]},{"name":"dev","channels":[{"name":"town-square"},{"name":"secret-project"}]}]}}
+{"type":"user","user":{"username":"joon","email":"joon@example.com","nickname":"Joon","teams":[{"name":"dev","channels":[{"name":"town-square"},{"name":"secret-project"}]}]}}
+{"type":"user","user":{"username":"gone","email":"gone@example.com","delete_at":1690000000000,"teams":[]}}
+{"type":"post","post":{"team":"dev","channel":"town-square","user":"mina","message":"배포 일정 공유 @joon","create_at":1700000000000,"reactions":[{"user":"joon","emoji_name":"thumbsup","create_at":1700000001000}],"replies":[{"user":"joon","message":"좋아요","create_at":1700000002000}]}}
+{"type":"post","post":{"team":"sales","channel":"town-square","user":"mina","message":"영업 공지","create_at":1700000003000}}
+{"type":"post","post":{"team":"dev","channel":"secret-project","user":"joon","message":"비밀 프로젝트 시작","create_at":1700000004000,"edit_at":1700000005000}}
+{"type":"direct_channel","direct_channel":{"members":["mina","joon"]}}
+{"type":"direct_post","direct_post":{"channel_members":["joon","mina"],"user":"joon","message":"개인 메시지","create_at":1700000006000}}

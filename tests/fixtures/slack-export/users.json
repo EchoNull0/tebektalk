@@ -1,0 +1,6 @@
+[
+ {"id":"U1","name":"ana","deleted":false,"profile":{"real_name":"Ana Kim","display_name":"","email":"Ana@Example.com"}},
+ {"id":"U2","name":"Ben.Lee","deleted":false,"profile":{"real_name":"Ben Lee","display_name":"benny","email":"ben@example.com"}},
+ {"id":"U3","name":"cy","deleted":true,"profile":{"real_name":"Cy Old"}},
+ {"id":"U4","name":"admin","deleted":false,"profile":{"real_name":"Already Here"}}
+]

@@ -3,7 +3,7 @@
 A self-hosted team chat server: one binary, one SQLite file, no user or
 message limits, single sign-on included.
 
-> **Status: early development (stage 5 of 8).** Accounts, channels, direct
+> **Status: early development (stage 6 of 8).** Accounts, channels, direct
 > messages, threads, reactions, editing and deleting, mentions, unread counts
 > kept on the server, search that works for Korean, file attachments,
 > company-account sign-in (OpenID Connect), browser notifications (Web Push),
@@ -40,6 +40,25 @@ or, if a TLS reverse proxy in front already encrypts, say so with
 `--behind-tls-proxy`. With neither, it refuses any `--listen` address but
 loopback, so a forgotten setting never serves plain HTTP to the network.
 Over HTTPS, responses carry HSTS and cookies are `Secure`.
+
+## Moving from Slack or Mattermost
+
+Stop the server, then:
+
+    unzip slack-export.zip -d slack-export
+    target/release/tebektalk import slack slack-export
+    target/release/tebektalk import mattermost export.jsonl   # mmctl export, unzipped
+
+People, public and private channels, direct and group messages, threads,
+reactions and edits come over with their original times; `<@U123>` style
+mentions become `@name`, so mentions and search work as if written here.
+Imported history counts as read. Files are not in these exports (a message
+that had some says which). People with the same user name as someone
+already here are joined to them; deactivated people come in disabled.
+Imported people have no password: on their first company sign-in
+(OpenID Connect) they become the imported person, matched by verified
+e-mail, else by user name. Or give one a password:
+`echo 'new-password' | tebektalk user passwd NAME`. Run each import once.
 
 ## Protocol in brief
 

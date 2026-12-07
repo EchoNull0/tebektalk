@@ -1,0 +1,7 @@
+[
+ {"type":"message","subtype":"channel_join","user":"U2","text":"<@U2> has joined the channel","ts":"1699990000.000100"},
+ {"type":"message","user":"U1","text":"회의록 공유합니다 <@U2> &amp; <!channel>","ts":"1699990001.000200","reactions":[{"name":"+1","users":["U2","U4"],"count":2},{"name":"party_parrot","users":["U2"],"count":1}],"thread_ts":"1699990001.000200","reply_count":1},
+ {"type":"message","user":"U2","text":"확인했어요 <https://docs.example/x|문서>","ts":"1699990005.000300","thread_ts":"1699990001.000200","parent_user_id":"U1"},
+ {"type":"message","user":"U3","text":"예전 사람의 글","ts":"1699990010.000400","edited":{"user":"U3","ts":"1699990020.000000"}},
+ {"type":"message","user":"U1","text":"","ts":"1699990030.000500","files":[{"name":"계획.pdf"}],"subtype":"file_share"}
+]
