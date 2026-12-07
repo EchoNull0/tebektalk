@@ -3,11 +3,11 @@
 A self-hosted team chat server: one binary, one SQLite file, no user or
 message limits, single sign-on included.
 
-> **Status: early development (stage 4 of 8).** Accounts, channels, direct
+> **Status: early development (stage 5 of 8).** Accounts, channels, direct
 > messages, threads, reactions, editing and deleting, mentions, unread counts
 > kept on the server, search that works for Korean, file attachments,
-> company-account sign-in (OpenID Connect), a resumable event stream and a
-> web client. Not yet: notifications, S3 storage for files.
+> company-account sign-in (OpenID Connect), browser notifications (Web Push),
+> a resumable event stream and a web client. Not yet: S3 storage for files.
 >
 > Files can also be sent **directly**, browser to browser (WebRTC): the
 > server stores only the name and size, so large files cost it no disk or
@@ -93,3 +93,20 @@ proxy for anything but a local test.
   ES256), issuer, audience, expiry and nonce are checked. A person's first
   sign-in creates their user (from `preferred_username`); it never takes
   over an existing user with the same name.
+- Notifications (Web Push, RFC 8030/8291/8292): on by default. A person
+  turns them on per browser in the web client ("Notifications off" next to
+  "Sign out"); phones get them from the browser, or from the site added to the
+  home screen (iOS 16.4+ only that way). A notification is sent for a direct
+  message, a mention (`@name`, `@channel`), or a reply in a thread you
+  started, and only when you have no chat open anywhere. The payload is
+  encrypted for the browser, so the browser vendor's push service (Google,
+  Mozilla, Apple, Microsoft) sees only ciphertext; with `--push-preview off`
+  it does not even carry the sender or text, just "new message". The
+  server's VAPID key is made on first start and kept in the database; give
+  `--push-subject mailto:ops@example.com` (or it uses `--public-url`) so push
+  services can reach the operator. Browsers allow notifications only over
+  HTTPS (or on `localhost`). `--no-push` turns the feature off. API:
+  `GET /api/push`, `POST /api/push/subscribe` (the browser's
+  `PushSubscription.toJSON()`), `/api/push/unsubscribe` (`endpoint`),
+  `/api/push/test`. Only the known push services' hosts are accepted as
+  endpoints, so the server cannot be made to post elsewhere.

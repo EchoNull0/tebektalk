@@ -54,13 +54,16 @@ fn uncompressed(pk: &p256::PublicKey) -> Vec<u8> {
     pk.to_sec1_point(false).as_bytes().to_vec()
 }
 
+/// Content key, nonce, and the sender's public key.
+type Derived = ([u8; 16], [u8; 12], Vec<u8>);
+
 /// Content key and nonce for one message (RFC 8291 section 3.4).
 fn derive(
     as_secret: &p256::SecretKey,
     ua_public: &[u8],
     auth: &[u8],
     salt: &[u8; 16],
-) -> Result<([u8; 16], [u8; 12], Vec<u8>), String> {
+) -> Result<Derived, String> {
     let ua = p256::PublicKey::from_sec1_bytes(ua_public).map_err(|_| "bad p256dh key")?;
     if ua_public.len() != 65 {
         return Err("p256dh: an uncompressed P-256 point".into());
@@ -68,10 +71,7 @@ fn derive(
     let as_public = uncompressed(&as_secret.public_key());
     let shared = as_secret.diffie_hellman(&ua);
     let prk_key = hmac256(auth, &[shared.raw_secret_bytes().as_slice()]);
-    let ikm = hmac256(
-        &prk_key,
-        &[b"WebPush: info\0", ua_public, &as_public, &[1]],
-    );
+    let ikm = hmac256(&prk_key, &[b"WebPush: info\0", ua_public, &as_public, &[1]]);
     let prk = hmac256(salt, &[&ikm]);
     let cek = hmac256(&prk, &[b"Content-Encoding: aes128gcm\0", &[1]]);
     let nonce = hmac256(&prk, &[b"Content-Encoding: nonce\0", &[1]]);
@@ -146,10 +146,7 @@ pub fn decrypt(ua_secret: &p256::SecretKey, auth: &[u8], body: &[u8]) -> Result<
     let ua_public = uncompressed(&ua_secret.public_key());
     let shared = ua_secret.diffie_hellman(&as_pk);
     let prk_key = hmac256(auth, &[shared.raw_secret_bytes().as_slice()]);
-    let ikm = hmac256(
-        &prk_key,
-        &[b"WebPush: info\0", &ua_public, as_public, &[1]],
-    );
+    let ikm = hmac256(&prk_key, &[b"WebPush: info\0", &ua_public, as_public, &[1]]);
     let prk = hmac256(&salt, &[&ikm]);
     let cek = hmac256(&prk, &[b"Content-Encoding: aes128gcm\0", &[1]]);
     let nonce = hmac256(&prk, &[b"Content-Encoding: nonce\0", &[1]]);
@@ -233,13 +230,14 @@ impl Push {
             Some(suffix) => host.ends_with(&format!(".{suffix}")),
             None => host == *k,
         });
-        let extra = self.extra_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host));
+        let extra = self
+            .extra_hosts
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(&host));
         if extra || (known && tls) {
             Ok(())
         } else {
-            Err(format!(
-                "endpoint: {host} is not a known push service"
-            ))
+            Err(format!("endpoint: {host} is not a known push service"))
         }
     }
 }
@@ -420,14 +418,17 @@ mod tests {
         let plaintext = b("V2hlbiBJIGdyb3cgdXAsIEkgd2FudCB0byBiZSBhIHdhdGVybWVsb24");
         let as_private = b("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw");
         let as_public = "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8";
-        let ua_public = b("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4");
+        let ua_public = b(
+            "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+        );
         let ua_private = b("q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94");
         let salt: [u8; 16] = b("DGv6ra1nlYgDCS1FRnbzlw").try_into().unwrap();
         let auth = b("BTBZMqHH6r4Tts7J_aSIgg");
 
         let as_secret = p256::SecretKey::from_slice(&as_private).unwrap();
         assert_eq!(b64url(&uncompressed(&as_secret.public_key())), as_public);
-        let shared = as_secret.diffie_hellman(&p256::PublicKey::from_sec1_bytes(&ua_public).unwrap());
+        let shared =
+            as_secret.diffie_hellman(&p256::PublicKey::from_sec1_bytes(&ua_public).unwrap());
         assert_eq!(
             b64url(shared.raw_secret_bytes()),
             "kyrL1jIIOHEzg3sM2ZWRHDRB62YACZhhSlknJ672kSs"
@@ -438,7 +439,8 @@ mod tests {
 
         let body = encrypt_with(&as_secret, &salt, &ua_public, &auth, &plaintext).unwrap();
         let header = "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8";
-        let ciphertext = "8pfeW0KbunFT06SuDKoJH9Ql87S1QUrdirN6GcG7sFz1y1sqLgVi1VhjVkHsUoEsbI_0LpXMuGvnzQ";
+        let ciphertext =
+            "8pfeW0KbunFT06SuDKoJH9Ql87S1QUrdirN6GcG7sFz1y1sqLgVi1VhjVkHsUoEsbI_0LpXMuGvnzQ";
         assert_eq!(b64url(&body[..86]), header);
         assert_eq!(b64url(&body[86..]), ciphertext);
 
@@ -457,7 +459,14 @@ mod tests {
         let mut bad = body.clone();
         *bad.last_mut().unwrap() ^= 1;
         assert!(decrypt(&ua, &auth, &bad).is_err());
-        assert!(encrypt(&uncompressed(&ua.public_key()), &auth, &[0u8; MAX_PLAINTEXT + 1]).is_err());
+        assert!(
+            encrypt(
+                &uncompressed(&ua.public_key()),
+                &auth,
+                &[0u8; MAX_PLAINTEXT + 1]
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -472,8 +481,7 @@ mod tests {
         let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(&b(k)).unwrap();
         let sig = p256::ecdsa::Signature::from_slice(&b(sig)).unwrap();
         vk.verify(input.as_bytes(), &sig).unwrap();
-        let claims: Value =
-            serde_json::from_slice(&b(input.split('.').nth(1).unwrap())).unwrap();
+        let claims: Value = serde_json::from_slice(&b(input.split('.').nth(1).unwrap())).unwrap();
         assert_eq!(claims["aud"], "https://fcm.googleapis.com");
         assert_eq!(claims["exp"], 1000 + 12 * 3600);
         assert_eq!(claims["sub"], "mailto:ops@example.com");

@@ -88,9 +88,14 @@ async function start() {
   $("new-dm").hidden = S.me.role === "guest";
   const keep = S.current && S.channels.get(S.current)?.member ? S.current : null;
   renderSidebar();
-  const first = keep || [...S.channels.values()].find((c) => c.member)?.id || null;
+  // Opened from a notification: ?c=<channel id>.
+  const asked = Number(new URLSearchParams(location.search).get("c"));
+  if (asked) history.replaceState(null, "", "/");
+  const wanted = asked && S.channels.get(asked)?.member ? asked : null;
+  const first = wanted || keep || [...S.channels.values()].find((c) => c.member)?.id || null;
   await openChannel(first);
   connect();
+  setupPush();
 }
 
 function showLogin() {
@@ -127,10 +132,91 @@ $("login-form").addEventListener("submit", async (ev) => {
 });
 
 $("logout").addEventListener("click", async () => {
+  // The next person on this browser must not get this one's notifications.
+  try { await pushOff(); } catch (_) { /* best effort */ }
   try { await api("POST", "/api/logout", {}); } catch (_) { /* signed out anyway */ }
   S.current = null;
   showLogin();
 });
+
+// ---------- notifications (Web Push) ----------
+
+const pushSupported = "serviceWorker" in navigator && "PushManager" in window && window.isSecureContext;
+
+function b64urlBytes(s) {
+  const b = atob(s.replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(b, (c) => c.charCodeAt(0));
+}
+
+async function pushSubscription() {
+  const reg = await navigator.serviceWorker.getRegistration("/");
+  return reg ? reg.pushManager.getSubscription() : null;
+}
+
+function showPush(on) {
+  $("notify").hidden = false;
+  $("notify").textContent = on ? "Notifications on" : "Notifications off";
+  $("notify").setAttribute("aria-pressed", on ? "true" : "false");
+}
+
+// After sign-in: show the switch, and keep this browser's subscription with
+// the person signed in now.
+async function setupPush() {
+  if (!pushSupported) return;
+  let cfg;
+  try { cfg = await api("GET", "/api/push"); } catch (_) { return; }
+  if (!cfg.enabled) return;
+  S.pushKey = cfg.key;
+  let sub = await pushSubscription().catch(() => null);
+  if (sub && Notification.permission === "granted") {
+    const k = sub.options && sub.options.applicationServerKey;
+    const same = k && btoa(String.fromCharCode(...new Uint8Array(k))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") === cfg.key;
+    if (!same) { await sub.unsubscribe().catch(() => {}); sub = null; }
+  }
+  if (sub && Notification.permission === "granted") {
+    try { await api("POST", "/api/push/subscribe", sub.toJSON()); } catch (_) { /* shown as off */ sub = null; }
+  }
+  showPush(!!sub);
+}
+
+async function pushOn() {
+  if (await Notification.requestPermission() !== "granted") {
+    throw new Error("Notifications are blocked for this site in the browser settings.");
+  }
+  const reg = await navigator.serviceWorker.register("/sw.js");
+  await navigator.serviceWorker.ready;
+  const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64urlBytes(S.pushKey) });
+  await api("POST", "/api/push/subscribe", sub.toJSON());
+  await api("POST", "/api/push/test", {});
+}
+
+async function pushOff() {
+  if (!pushSupported) return;
+  const sub = await pushSubscription();
+  if (!sub) return;
+  try { await api("POST", "/api/push/unsubscribe", { endpoint: sub.endpoint }); } finally { await sub.unsubscribe(); }
+}
+
+$("notify").addEventListener("click", async () => {
+  const on = $("notify").getAttribute("aria-pressed") === "true";
+  $("notify").disabled = true;
+  try {
+    if (on) await pushOff(); else await pushOn();
+    showPush(!on);
+  } catch (e) {
+    alert(e.message || String(e));
+  } finally {
+    $("notify").disabled = false;
+  }
+});
+
+// A click on a notification while the chat is open: go to that channel.
+if (pushSupported) {
+  navigator.serviceWorker.addEventListener("message", (ev) => {
+    const id = ev.data && ev.data.open;
+    if (id && S.channels.get(id)?.member) openChannel(id);
+  });
+}
 
 // ---------- event stream ----------
 

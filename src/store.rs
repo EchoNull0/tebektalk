@@ -432,7 +432,9 @@ impl Store {
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let c = self.lock();
         let found: Option<String> = c
-            .query_row("SELECT value FROM meta WHERE key = 'vapid_key'", [], |r| r.get(0))
+            .query_row("SELECT value FROM meta WHERE key = 'vapid_key'", [], |r| {
+                r.get(0)
+            })
             .optional()?;
         if let Some(k) = found {
             return b64
@@ -454,7 +456,13 @@ impl Store {
 
     /// Records a browser's subscription for the actor. The same browser
     /// signed in as someone else moves to that person.
-    pub fn add_push_sub(&self, actor: &User, endpoint: &str, p256dh: &str, auth: &str) -> Result<()> {
+    pub fn add_push_sub(
+        &self,
+        actor: &User,
+        endpoint: &str,
+        p256dh: &str,
+        auth: &str,
+    ) -> Result<()> {
         let mut c = self.lock();
         let tx = c.transaction()?;
         tx.execute(
@@ -493,7 +501,8 @@ impl Store {
 
     /// The push service said the subscription is gone.
     pub fn drop_push_sub(&self, id: i64) -> Result<()> {
-        self.lock().execute("DELETE FROM push_subs WHERE id = ?1", [id])?;
+        self.lock()
+            .execute("DELETE FROM push_subs WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -512,9 +521,8 @@ impl Store {
         let mut c = self.lock();
         let tx = c.transaction()?;
         let queued: Vec<(i64, i64, Option<i64>)> = {
-            let mut st = tx.prepare(
-                "SELECT id, user_id, message_id FROM push_queue ORDER BY id LIMIT ?1",
-            )?;
+            let mut st =
+                tx.prepare("SELECT id, user_id, message_id FROM push_queue ORDER BY id LIMIT ?1")?;
             st.query_map([n as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<std::result::Result<_, _>>()?
         };
@@ -541,7 +549,12 @@ impl Store {
                 continue;
             }
             let Some(mid) = mid else {
-                jobs.push(PushJob { user_id: uid, always: true, note: PushNote::Test, subs });
+                jobs.push(PushJob {
+                    user_id: uid,
+                    always: true,
+                    note: PushNote::Test,
+                    subs,
+                });
                 continue;
             };
             let found: Option<(i64, String, String, String, bool, String)> = tx

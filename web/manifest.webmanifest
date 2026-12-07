@@ -1,0 +1,9 @@
+{
+  "name": "Tebektalk",
+  "short_name": "Tebektalk",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#1f2a44"
+}

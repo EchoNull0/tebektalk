@@ -5,6 +5,8 @@ use crate::api::Response;
 const INDEX: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const APP_CSS: &str = include_str!("../web/app.css");
+const SW_JS: &str = include_str!("../web/sw.js");
+const MANIFEST: &str = include_str!("../web/manifest.webmanifest");
 
 /// No inline scripts or styles anywhere, so the policy can be strict: an
 /// injected `<script>` or `onerror=` in a message would not run even if
@@ -62,6 +64,12 @@ pub fn asset(path: &str) -> Option<Response> {
         "/" | "/index.html" => (INDEX, "text/html; charset=utf-8", "no-cache"),
         "/app.js" => (APP_JS, "text/javascript; charset=utf-8", "no-cache"),
         "/app.css" => (APP_CSS, "text/css; charset=utf-8", "no-cache"),
+        // Service worker for notifications; at the root so its scope is the
+        // whole site.
+        "/sw.js" => (SW_JS, "text/javascript; charset=utf-8", "no-cache"),
+        // Lets phones add the chat to the home screen as an app (iOS sends
+        // notifications only to such apps).
+        "/manifest.webmanifest" => (MANIFEST, "application/manifest+json", "no-cache"),
         _ => return None,
     };
     Some(Response {

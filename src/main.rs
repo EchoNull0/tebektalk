@@ -134,7 +134,11 @@ fn setup_oidc(args: &[String], app: &tebektalk::server::App) {
 /// a TURN server) and `--stun ADDR` (run the built-in STUN server on a UDP
 /// address; browsers use it at this server's host name).
 /// Web Push (browser notifications), on unless `--no-push`.
-fn setup_push(args: &[String], app: &tebektalk::server::App, store: &Store) -> Option<Arc<tebektalk::webpush::Push>> {
+fn setup_push(
+    args: &[String],
+    app: &tebektalk::server::App,
+    store: &Store,
+) -> Option<Arc<tebektalk::webpush::Push>> {
     if args.iter().any(|a| a == "--no-push") {
         return None;
     }
@@ -151,13 +155,18 @@ fn setup_push(args: &[String], app: &tebektalk::server::App, store: &Store) -> O
     };
     // Extra push hosts: only for tests against a local stand-in service.
     let extra_hosts = std::env::var("TEBEKTALK_PUSH_TEST_HOSTS")
-        .map(|v| v.split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect())
+        .map(|v| {
+            v.split(',')
+                .map(|h| h.trim().to_string())
+                .filter(|h| !h.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
     let secret = store
         .vapid_secret()
         .unwrap_or_else(|e| die(&format!("VAPID key: {e:?}")));
-    let vapid = tebektalk::webpush::Vapid::from_secret(&secret, subject)
-        .unwrap_or_else(|e| die(&e));
+    let vapid =
+        tebektalk::webpush::Vapid::from_secret(&secret, subject).unwrap_or_else(|e| die(&e));
     let push = Arc::new(tebektalk::webpush::Push {
         vapid,
         extra_hosts,
@@ -223,7 +232,11 @@ fn main() {
                     ));
                 }
                 if let Some(p) = push {
-                    tokio::spawn(tebektalk::webpush::run(store.clone(), app.api.hub.clone(), p));
+                    tokio::spawn(tebektalk::webpush::run(
+                        store.clone(),
+                        app.api.hub.clone(),
+                        p,
+                    ));
                 }
                 tebektalk::server::serve(listener, app).await;
             });

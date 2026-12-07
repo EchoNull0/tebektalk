@@ -135,6 +135,12 @@ try:
         expect(b.locator("#me")).to_have_text("Ben Lee", timeout=T)
         check("both sign in", True)
 
+        # Web Push: the switch shows, and the service worker is served and
+        # registers (a real push service is not reachable from CI).
+        expect(a.locator("#notify")).to_have_text("Notifications off", timeout=T)
+        ok = a.evaluate("navigator.serviceWorker.register('/sw.js').then(r => r.scope === location.origin + '/')")
+        check("notification switch shows; service worker registers for the whole site", ok)
+
         # ana creates a channel; ben sees it appear live under "Other channels"
         a.click("#new-channel-toggle")
         a.fill("#new-channel-name", "general")
@@ -440,6 +446,12 @@ try:
               and "연락처: kim@test.example.com" in body and "견적 부탁드립니다." in body
               and "예상 인원" not in body)
         site.shutdown()
+
+        # a notification click opens /?c=<channel>: that channel is shown
+        target = b.evaluate("[...S.channels.values()].find(c => c.member && c.id !== S.current).id")
+        b.goto(f"{BASE}/?c={target}")
+        b.wait_for_function(f"S.current === {target} && location.search === ''", timeout=T)
+        check("opening from a notification shows its channel", True)
 
         # sign out ends the session for the stream too
         b.click("#logout")

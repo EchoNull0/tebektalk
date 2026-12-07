@@ -78,8 +78,10 @@ async fn push_service() -> (u16, Inbox) {
                 });
                 let _ = w
                     .write_all(
-                        format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                            .as_bytes(),
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
                     )
                     .await;
             });
@@ -235,21 +237,51 @@ async fn notifications_reach_offline_browsers() {
     let bob_browser = Browser::new(3, format!("http://127.0.0.1:{port}/bob"));
     let mut evil = bob_browser.json();
     evil["endpoint"] = json!("https://evil.example/collect");
-    assert_eq!(http(a, "POST", "/api/push/subscribe", &bob, evil).await.0, 400);
+    assert_eq!(
+        http(a, "POST", "/api/push/subscribe", &bob, evil).await.0,
+        400
+    );
     let mut bad_key = bob_browser.json();
     bad_key["keys"]["p256dh"] = json!("AAAA");
-    assert_eq!(http(a, "POST", "/api/push/subscribe", &bob, bad_key).await.0, 400);
+    assert_eq!(
+        http(a, "POST", "/api/push/subscribe", &bob, bad_key)
+            .await
+            .0,
+        400
+    );
     let (st, _) = http(a, "POST", "/api/push/subscribe", &bob, bob_browser.json()).await;
     assert_eq!(st, 201);
     let carol_browser = Browser::new(5, format!("http://127.0.0.1:{port}/gone/carol"));
-    let (st, _) = http(a, "POST", "/api/push/subscribe", &carol, carol_browser.json()).await;
+    let (st, _) = http(
+        a,
+        "POST",
+        "/api/push/subscribe",
+        &carol,
+        carol_browser.json(),
+    )
+    .await;
     assert_eq!(st, 201);
 
-    let (_, ch) = http(a, "POST", "/api/channels", &alice, json!({"name": "general"})).await;
+    let (_, ch) = http(
+        a,
+        "POST",
+        "/api/channels",
+        &alice,
+        json!({"name": "general"}),
+    )
+    .await;
     let cid = ch["id"].as_i64().unwrap();
     for t in [&bob, &carol] {
         assert_eq!(
-            http(a, "POST", &format!("/api/channels/{cid}/join"), t, Value::Null).await.0,
+            http(
+                a,
+                "POST",
+                &format!("/api/channels/{cid}/join"),
+                t,
+                Value::Null
+            )
+            .await
+            .0,
             200
         );
     }
@@ -287,7 +319,10 @@ async fn notifications_reach_offline_browsers() {
         assert_eq!(n["body"], "@bob 배포 끝났어요");
         assert_eq!(n["channel_id"], cid);
         assert_eq!(n["message_id"], mid);
-        assert!(tebektalk::webpush::decrypt(&carol_browser.secret, &carol_browser.auth, &d.body).is_err());
+        assert!(
+            tebektalk::webpush::decrypt(&carol_browser.secret, &carol_browser.auth, &d.body)
+                .is_err()
+        );
     }
 
     // With the chat open, Bob sees it there: no notification.
@@ -311,7 +346,10 @@ async fn notifications_reach_offline_browsers() {
     wait_for(&inbox, 2).await; // his own message: nothing
     post(&carol, cid, "감사합니다", Some(root)).await;
     wait_for(&inbox, 3).await;
-    assert_eq!(bob_browser.read(&inbox.lock().unwrap()[2])["title"], "Carol · #general");
+    assert_eq!(
+        bob_browser.read(&inbox.lock().unwrap()[2])["title"],
+        "Carol · #general"
+    );
 
     // Carol's push service says her subscription is gone: it is forgotten.
     post(&alice, cid, "@carol 고마워요", None).await;
@@ -327,7 +365,10 @@ async fn notifications_reach_offline_browsers() {
     wait_for(&inbox, 5).await;
 
     // A test notification goes even with the chat open.
-    assert_eq!(http(a, "POST", "/api/push/test", &bob, Value::Null).await.0, 202);
+    assert_eq!(
+        http(a, "POST", "/api/push/test", &bob, Value::Null).await.0,
+        202
+    );
     wait_for(&inbox, 6).await;
     assert_eq!(bob_browser.read(&inbox.lock().unwrap()[5])["tag"], "test");
 
@@ -353,7 +394,14 @@ async fn without_preview_only_that_there_is_a_message() {
     let (bob, bob_id) = user(&s.store, "bob", "Bob");
     let b = Browser::new(7, format!("http://127.0.0.1:{port}/b"));
     http(&s.addr, "POST", "/api/push/subscribe", &bob, b.json()).await;
-    let (_, dm) = http(&s.addr, "POST", "/api/dms", &alice, json!({"user_ids": [bob_id]})).await;
+    let (_, dm) = http(
+        &s.addr,
+        "POST",
+        "/api/dms",
+        &alice,
+        json!({"user_ids": [bob_id]}),
+    )
+    .await;
     http(
         &s.addr,
         "POST",
@@ -398,7 +446,9 @@ fn deleted_or_unreadable_messages_are_not_sent() {
     // Deleted before it was sent: dropped.
     let (m1, _) = store.post_message(&alice, cid, "@bob one", None).unwrap();
     store.post_message(&alice, cid, "@bob two", None).unwrap();
-    store.delete_message(&alice, m1["id"].as_i64().unwrap()).unwrap();
+    store
+        .delete_message(&alice, m1["id"].as_i64().unwrap())
+        .unwrap();
     assert_eq!(text_of(store.take_push_batch(10).unwrap()), ["@bob two"]);
     assert!(store.take_push_batch(10).unwrap().is_empty());
     // Bob left the channel before it was sent: dropped.

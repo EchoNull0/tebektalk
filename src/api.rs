@@ -317,10 +317,12 @@ impl Api {
                     .map(|p| (200, p))
             }
             (["api", "push"], "GET") => match self.push.get() {
-                Some(p) => self
-                    .store
-                    .push_sub_count(&user)
-                    .map(|n| (200, json!({"enabled": true, "key": p.vapid.public, "subscriptions": n}))),
+                Some(p) => self.store.push_sub_count(&user).map(|n| {
+                    (
+                        200,
+                        json!({"enabled": true, "key": p.vapid.public, "subscriptions": n}),
+                    )
+                }),
                 None => Ok((200, json!({"enabled": false}))),
             },
             (["api", "push", "subscribe"], "POST") => {
