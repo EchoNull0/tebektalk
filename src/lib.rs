@@ -1,0 +1,9 @@
+//! Tebektalk: a self-hosted team chat server.
+//!
+//! Copyright (c) TEBEKNET LLC. AGPL-3.0-only; commercial licences available.
+
+pub mod api;
+pub mod auth;
+pub mod server;
+pub mod store;
+pub mod util;

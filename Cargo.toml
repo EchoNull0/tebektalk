@@ -1,0 +1,27 @@
+[package]
+name = "tebektalk"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+description = "A self-hosted team chat server in one binary"
+
+[dependencies]
+argon2 = "0.6.0"
+base64 = "0.23.1"
+futures-util = "0.3.34"
+getrandom = "0.4.3"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "macros", "signal", "sync", "io-util"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "connect"] }
+
+[profile.dev.package."*"]
+opt-level = 3

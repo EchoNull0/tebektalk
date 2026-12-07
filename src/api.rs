@@ -1,0 +1,252 @@
+//! HTTP API: JSON commands. Runs on blocking threads (SQLite, argon2).
+
+use crate::auth;
+use crate::store::{Error, Role, Store, User};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+pub const SESSION_COOKIE: &str = "tebektalk_session";
+
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub cookie: Option<String>,
+    pub authorization: Option<String>,
+    pub origin: Option<String>,
+    pub host: Option<String>,
+    pub content_type: Option<String>,
+    pub body: String,
+}
+
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl Response {
+    pub fn json(status: u16, v: &Value) -> Response {
+        Response {
+            status,
+            headers: vec![
+                ("content-type".into(), "application/json".into()),
+                ("cache-control".into(), "no-store".into()),
+            ],
+            body: v.to_string(),
+        }
+    }
+    pub fn error(status: u16, msg: &str) -> Response {
+        Response::json(status, &json!({"error": msg}))
+    }
+}
+
+fn from_err(e: Error) -> Response {
+    match e {
+        Error::NotFound => Response::error(404, "not found"),
+        Error::Forbidden => Response::error(403, "forbidden"),
+        Error::Conflict(m) => Response::error(409, &m),
+        Error::Invalid(m) => Response::error(400, &m),
+        Error::Db(m) => {
+            eprintln!("database error: {m}");
+            Response::error(500, "internal error")
+        }
+    }
+}
+
+pub fn query_param(query: &str, name: &str) -> Option<String> {
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        (k == name).then(|| v.to_string())
+    })
+}
+
+/// The session token from `Authorization: Bearer` or the session cookie.
+pub fn session_token(authorization: Option<&str>, cookie: Option<&str>) -> Option<String> {
+    if let Some(t) = authorization.and_then(|a| a.strip_prefix("Bearer ")) {
+        return Some(t.trim().to_string());
+    }
+    cookie?.split(';').find_map(|c| {
+        let (k, v) = c.trim().split_once('=')?;
+        (k == SESSION_COOKIE).then(|| v.to_string())
+    })
+}
+
+/// Cross-site requests are refused: a browser always sends `Origin` on
+/// cross-origin POSTs and WebSocket handshakes, and it must name this host.
+/// Requests without `Origin` (non-browser clients) pass.
+pub fn same_origin(origin: Option<&str>, host: Option<&str>) -> bool {
+    let Some(origin) = origin else { return true };
+    let Some(host) = host else { return false };
+    let Some((_, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    rest.trim_end_matches('/').eq_ignore_ascii_case(host)
+}
+
+pub struct Api {
+    pub store: Arc<Store>,
+}
+
+impl Api {
+    pub fn authenticate(&self, req: &Request) -> Option<User> {
+        let token = session_token(req.authorization.as_deref(), req.cookie.as_deref())?;
+        self.store.session_user(&token).ok().flatten()
+    }
+
+    pub fn handle(&self, req: &Request) -> Response {
+        if req.method != "GET" && req.method != "HEAD" {
+            if !same_origin(req.origin.as_deref(), req.host.as_deref()) {
+                return Response::error(403, "cross-origin request refused");
+            }
+            // A JSON content type cannot be sent cross-site without a CORS
+            // preflight, which this server never grants.
+            let json_ct = req
+                .content_type
+                .as_deref()
+                .is_some_and(|c| c.starts_with("application/json"));
+            if !json_ct {
+                return Response::error(415, "use Content-Type: application/json");
+            }
+        }
+        let parts: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+        let m = req.method.as_str();
+        if let (["api", "login"], "POST") = (parts.as_slice(), m) {
+            return self.login(req);
+        }
+        let Some(user) = self.authenticate(req) else {
+            return Response::error(401, "sign in first");
+        };
+        let body: Value = if req.body.is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_str(&req.body) {
+                Ok(v) => v,
+                Err(_) => return Response::error(400, "body is not JSON"),
+            }
+        };
+        let r = match (parts.as_slice(), m) {
+            (["api", "logout"], "POST") => {
+                if let Some(t) = session_token(req.authorization.as_deref(), req.cookie.as_deref())
+                {
+                    let _ = self.store.delete_session(&t);
+                }
+                let mut r = Response::json(200, &json!({}));
+                r.headers.push((
+                    "set-cookie".into(),
+                    format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
+                ));
+                return r;
+            }
+            (["api", "state"], "GET") => self.store.state(&user).map(|v| (200, v)),
+            (["api", "users"], "POST") => self.create_user(&user, &body),
+            (["api", "channels"], "POST") => {
+                let name = body["name"].as_str().unwrap_or("");
+                let private = body["private"].as_bool().unwrap_or(false);
+                self.store
+                    .create_channel(&user, name, private)
+                    .map(|c| (201, c))
+            }
+            (["api", "channels", id, "join"], "POST") => {
+                let id = parse_id(id);
+                self.store.join_channel(&user, id).map(|c| (200, c))
+            }
+            (["api", "channels", id, "leave"], "POST") => self
+                .store
+                .remove_member(&user, parse_id(id), user.id)
+                .map(|_| (200, json!({}))),
+            (["api", "channels", id, "members"], "POST") => {
+                let uid = body["user_id"].as_i64().unwrap_or(0);
+                self.store
+                    .add_member(&user, parse_id(id), uid)
+                    .map(|_| (200, json!({})))
+            }
+            (["api", "channels", id, "members", uid, "remove"], "POST") => self
+                .store
+                .remove_member(&user, parse_id(id), parse_id(uid))
+                .map(|_| (200, json!({}))),
+            (["api", "channels", id, "messages"], "GET") => {
+                let before = query_param(&req.query, "before").and_then(|s| s.parse().ok());
+                let limit = query_param(&req.query, "limit")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(50);
+                self.store
+                    .messages(&user, parse_id(id), before, limit)
+                    .map(|v| (200, json!({"messages": v})))
+            }
+            (["api", "dms"], "POST") => {
+                let ids: Vec<i64> = body["user_ids"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_i64).collect())
+                    .unwrap_or_default();
+                self.store.open_dm(&user, &ids).map(|c| (200, c))
+            }
+            (["api", "messages"], "POST") => {
+                let channel = body["channel_id"].as_i64().unwrap_or(0);
+                let Some(text) = body["body"].as_str() else {
+                    return Response::error(400, "body: string required");
+                };
+                let nonce = body["nonce"].as_str();
+                self.store
+                    .post_message(&user, channel, text, nonce)
+                    .map(|(msg, created)| (if created { 201 } else { 200 }, msg))
+            }
+            _ => return Response::error(404, "no such endpoint"),
+        };
+        match r {
+            Ok((status, v)) => Response::json(status, &v),
+            Err(e) => from_err(e),
+        }
+    }
+
+    fn login(&self, req: &Request) -> Response {
+        let Ok(body) = serde_json::from_str::<Value>(&req.body) else {
+            return Response::error(400, "body is not JSON");
+        };
+        let name = body["name"].as_str().unwrap_or("");
+        let password = body["password"].as_str().unwrap_or("");
+        let found = match self.store.user_for_login(name) {
+            Ok(f) => f,
+            Err(e) => return from_err(e),
+        };
+        let ok = auth::verify_password(password, found.as_ref().map(|(_, h)| h.as_str()));
+        let Some((user, _)) = found.filter(|_| ok) else {
+            return Response::error(401, "wrong name or password");
+        };
+        let token = match self.store.create_session(user.id) {
+            Ok(t) => t,
+            Err(e) => return from_err(e),
+        };
+        let mut r = Response::json(200, &json!({"token": token, "user": user.json()}));
+        r.headers.push((
+            "set-cookie".into(),
+            format!(
+                "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+                crate::store::SESSION_SECS
+            ),
+        ));
+        r
+    }
+
+    fn create_user(&self, actor: &User, body: &Value) -> Result<(u16, Value), Error> {
+        if actor.role != Role::Admin {
+            return Err(Error::Forbidden);
+        }
+        let name = body["name"].as_str().unwrap_or("");
+        let password = body["password"].as_str().unwrap_or("");
+        if password.chars().count() < 8 {
+            return Err(Error::Invalid("password: at least 8 characters".into()));
+        }
+        let role = Role::parse(body["role"].as_str().unwrap_or("member"))
+            .ok_or_else(|| Error::Invalid("role: admin, member or guest".into()))?;
+        let hash = auth::hash_password(password).map_err(Error::Db)?;
+        let display = body["display_name"].as_str().unwrap_or("");
+        self.store
+            .create_user(name, display, &hash, role)
+            .map(|u| (201, u.json()))
+    }
+}
+
+fn parse_id(s: &str) -> i64 {
+    s.parse().unwrap_or(0)
+}
