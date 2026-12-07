@@ -40,6 +40,7 @@ impl App {
                 limiter: crate::limit::Limiter::default(),
                 hub: Arc::new(crate::signal::Hub::default()),
                 inquiry: std::sync::OnceLock::new(),
+                oidc: std::sync::OnceLock::new(),
             },
         })
     }
@@ -117,6 +118,12 @@ async fn respond(
     {
         return Ok(build(r));
     }
+    if request_base.method == "GET" && request_base.path == "/api/oidc/login" {
+        return Ok(oidc_login(app).await);
+    }
+    if request_base.method == "GET" && request_base.path == "/api/oidc/callback" {
+        return Ok(oidc_callback(app, request_base).await);
+    }
     if request_base.path == "/api/files" && request_base.method == "POST" {
         return Ok(upload(app, req, request_base).await);
     }
@@ -148,6 +155,90 @@ fn build(r: Response) -> HyperResponse {
     }
     b.body(full(r.body))
         .unwrap_or_else(|_| hyper::Response::new(full("internal error")))
+}
+
+fn redirect(to: &str, cookies: &[String]) -> HyperResponse {
+    let mut b = hyper::Response::builder()
+        .status(302)
+        .header("location", to)
+        .header("cache-control", "no-store")
+        .header("referrer-policy", "no-referrer");
+    for c in cookies {
+        b = b.header("set-cookie", c);
+    }
+    b.body(full(Bytes::new()))
+        .unwrap_or_else(|_| build(Response::error(500, "internal error")))
+}
+
+/// Back to the app with a message for the sign-in form.
+fn login_error(msg: &str) -> HyperResponse {
+    eprintln!("company sign-in failed: {msg}");
+    redirect(
+        &format!("/?login_error={}", crate::oidc::pct(msg)),
+        &[format!(
+            "{}=; Path=/api/oidc; HttpOnly; SameSite=Lax; Max-Age=0",
+            crate::oidc::STATE_COOKIE
+        )],
+    )
+}
+
+/// `GET /api/oidc/login`: off to the company's sign-in page.
+async fn oidc_login(app: Arc<App>) -> HyperResponse {
+    let Some(o) = app.api.oidc.get().cloned() else {
+        return build(Response::error(404, "company sign-in is not set up"));
+    };
+    match o.begin().await {
+        Ok((url, state)) => redirect(
+            &url,
+            &[format!(
+                "{}={state}; Path=/api/oidc; HttpOnly; SameSite=Lax; Max-Age=600",
+                crate::oidc::STATE_COOKIE
+            )],
+        ),
+        Err(e) => login_error(&format!("the sign-in service cannot be reached ({e})")),
+    }
+}
+
+/// `GET /api/oidc/callback?code=…&state=…`: back from the company's page.
+async fn oidc_callback(app: Arc<App>, r: Request) -> HyperResponse {
+    let Some(o) = app.api.oidc.get().cloned() else {
+        return build(Response::error(404, "company sign-in is not set up"));
+    };
+    let q = |k: &str| query_param(&r.query, k).map(|v| crate::api::url_decode(&v));
+    if let Some(e) = q("error") {
+        return login_error(&format!("the sign-in service said: {e}"));
+    }
+    let (Some(code), Some(state)) = (q("code"), q("state")) else {
+        return login_error("incomplete answer from the sign-in service");
+    };
+    let mine = crate::api::cookie(r.cookie.as_deref(), crate::oidc::STATE_COOKIE);
+    let claims = match o.finish(&state, &code, mine.as_deref()).await {
+        Ok(c) => c,
+        Err(e) => return login_error(&e),
+    };
+    let (store, issuer) = (app.store().clone(), o.cfg.issuer.clone());
+    let made = tokio::task::spawn_blocking(move || {
+        let user = store.oidc_user(&issuer, &claims)?;
+        store.create_session(user.id)
+    })
+    .await;
+    let Ok(Ok(token)) = made else {
+        return login_error("this account cannot sign in here");
+    };
+    redirect(
+        "/",
+        &[
+            format!(
+                "{}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+                crate::api::SESSION_COOKIE,
+                crate::store::SESSION_SECS
+            ),
+            format!(
+                "{}=; Path=/api/oidc; HttpOnly; SameSite=Lax; Max-Age=0",
+                crate::oidc::STATE_COOKIE
+            ),
+        ],
+    )
 }
 
 async fn user_of(app: &Arc<App>, req: &Request) -> Option<User> {

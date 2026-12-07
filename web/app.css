@@ -9,6 +9,7 @@ input, select, textarea { font: inherit; padding: .4em; border: 1px solid #b9bec
 #login { display: grid; place-items: center; height: 100%; }
 #login form { display: grid; gap: .7em; width: min(22em, 90vw); }
 #login label { display: grid; gap: .2em; }
+a.button { display: block; text-align: center; padding: .45em .8em; border: 1px solid #2d5fd3; border-radius: 6px; color: #2d5fd3; text-decoration: none; }
 #app { display: grid; grid-template-columns: 16em 1fr; height: 100%; }
 #sidebar { background: #20242c; color: #d8dbe0; padding: .8em; overflow-y: auto; }
 #sidebar header { display: flex; justify-content: space-between; font-weight: 600; }

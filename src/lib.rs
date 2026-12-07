@@ -5,9 +5,11 @@
 pub mod api;
 pub mod auth;
 pub mod files;
+pub mod http_client;
 pub mod inquiry;
 pub mod limit;
 pub mod mail;
+pub mod oidc;
 pub mod server;
 pub mod signal;
 pub mod store;

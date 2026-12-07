@@ -91,6 +91,16 @@ pub struct Api {
     pub hub: Arc<crate::signal::Hub>,
     /// Website inquiries, when enabled (`--inquiries`).
     pub inquiry: std::sync::OnceLock<Inquiry>,
+    /// Company-account sign-in, when configured.
+    pub oidc: std::sync::OnceLock<Arc<crate::oidc::Oidc>>,
+}
+
+/// A cookie's value from a Cookie header.
+pub fn cookie(header: Option<&str>, name: &str) -> Option<String> {
+    header?.split(';').find_map(|c| {
+        let (k, v) = c.trim().split_once('=')?;
+        (k == name).then(|| v.to_string())
+    })
 }
 
 pub struct Inquiry {
@@ -140,6 +150,10 @@ impl Api {
                 }
                 None => Response::json(200, &json!({"enabled": false})),
             };
+        }
+        if let (["api", "auth", "config"], "GET") = (parts.as_slice(), m) {
+            let label = self.oidc.get().map(|o| o.cfg.label.clone());
+            return Response::json(200, &json!({"oidc": label}));
         }
         if let (["api", "inquiry"], "POST") = (parts.as_slice(), m) {
             return self.inquire(req);

@@ -5,9 +5,9 @@ message limits, single sign-on included.
 
 > **Status: early development (stage 4 of 8).** Accounts, channels, direct
 > messages, threads, reactions, editing and deleting, mentions, unread counts
-> kept on the server, search that works for Korean, file attachments, a
-> resumable event stream and a web client. Not yet: single sign-on,
-> notifications, S3 storage for files.
+> kept on the server, search that works for Korean, file attachments,
+> company-account sign-in (OpenID Connect), a resumable event stream and a
+> web client. Not yet: notifications, S3 storage for files.
 >
 > Files can also be sent **directly**, browser to browser (WebRTC): the
 > server stores only the name and size, so large files cost it no disk or
@@ -84,3 +84,12 @@ proxy for anything but a local test.
 - Bots: `tebektalk bot add NAME` prints a token; a program uses it as
   `Authorization: Bearer …` with the same API and event stream as the web
   client.
+- Company accounts (OpenID Connect, e.g. [Tebekey](https://github.com/EchoNull0/tebekey)):
+  `--oidc-issuer https://id.example.com --oidc-client-id tebektalk
+  --public-url https://chat.example.com`, client secret in
+  `TEBEKTALK_OIDC_SECRET`; register `https://chat.example.com/api/oidc/callback`
+  as the redirect URI. The sign-in form then offers the company account.
+  Authorization code flow with PKCE; the ID token's signature (RS256 or
+  ES256), issuer, audience, expiry and nonce are checked. A person's first
+  sign-in creates their user (from `preferred_username`); it never takes
+  over an existing user with the same name.

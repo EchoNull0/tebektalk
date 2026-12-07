@@ -8,6 +8,8 @@ const USAGE: &str = "usage:
                   [--stun UDP-ADDR] [--ice-servers JSON]
                   [--inquiry-email TO --inquiry-from FROM [--inquiry-scenario FILE]
                    [--widget-origins ORIGINS]]   (SMTP server in TEBEKTALK_SMTP)
+                  [--oidc-issuer URL --oidc-client-id ID --public-url URL [--oidc-label TEXT]]
+                                                 (client secret in TEBEKTALK_OIDC_SECRET)
   tebektalk bot add NAME [--display-name TEXT] [--data DIR]
       (prints a token for the bot to use as Authorization: Bearer)
   tebektalk user add NAME [--role admin|member|guest] [--display-name TEXT] [--data DIR]
@@ -102,6 +104,31 @@ fn setup_inquiries(args: &[String], app: &tebektalk::server::App) -> Option<Mail
     Some((smtp, from, to, wake))
 }
 
+/// Company-account sign-in: `--oidc-issuer URL --oidc-client-id ID
+/// --public-url URL [--oidc-label TEXT]`, client secret in the environment
+/// variable TEBEKTALK_OIDC_SECRET.
+fn setup_oidc(args: &[String], app: &tebektalk::server::App) {
+    let Some(issuer) = opt(args, "--oidc-issuer") else {
+        return;
+    };
+    let client_id = opt(args, "--oidc-client-id")
+        .unwrap_or_else(|| die("--oidc-client-id is needed with --oidc-issuer"));
+    let public = opt(args, "--public-url").unwrap_or_else(|| die("--public-url (this server's address, e.g. https://chat.example.com) is needed with --oidc-issuer"));
+    let secret = std::env::var("TEBEKTALK_OIDC_SECRET")
+        .unwrap_or_else(|_| die("set TEBEKTALK_OIDC_SECRET for --oidc-issuer"));
+    tebektalk::http_client::split_url(&issuer)
+        .unwrap_or_else(|e| die(&format!("--oidc-issuer: {e}")));
+    let label = opt(args, "--oidc-label").unwrap_or_else(|| "회사 계정으로 로그인".into());
+    let o = tebektalk::oidc::Oidc::new(tebektalk::oidc::Config {
+        issuer,
+        client_id,
+        client_secret: secret,
+        redirect_uri: format!("{}/api/oidc/callback", public.trim_end_matches('/')),
+        label,
+    });
+    let _ = app.api.oidc.set(Arc::new(o));
+}
+
 /// Peer-to-peer file settings: `--ice-servers JSON` (RTCIceServer list, e.g.
 /// a TURN server) and `--stun ADDR` (run the built-in STUN server on a UDP
 /// address; browsers use it at this server's host name).
@@ -135,6 +162,7 @@ fn main() {
             let listen = opt(&args, "--listen").unwrap_or_else(|| "127.0.0.1:8080".into());
             let app = tebektalk::server::App::new(store.clone());
             let mailer = setup_inquiries(&args, &app);
+            setup_oidc(&args, &app);
             let rt = tokio::runtime::Runtime::new().unwrap_or_else(|e| die(&e.to_string()));
             rt.block_on(async {
                 let listener = tokio::net::TcpListener::bind(&listen)

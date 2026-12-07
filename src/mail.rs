@@ -258,32 +258,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     }
 }
 
-// ring: no post-quantum key exchange, which mail servers do not need yet;
-// the same provider Tebekey uses, so no second crypto library.
-#[allow(deprecated)]
-fn tls_connector() -> tokio_rustls::TlsConnector {
-    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("TLS versions")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    tokio_rustls::TlsConnector::from(Arc::new(cfg))
-}
-
 async fn tls(
     io: TcpStream,
     host: &str,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     let name = tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| format!("bad host name {host}"))?;
-    tokio::time::timeout(TIMEOUT, tls_connector().connect(name, io))
-        .await
-        .map_err(|_| "TLS timed out")?
-        .map_err(|e| format!("TLS: {e}"))
+    tokio::time::timeout(
+        TIMEOUT,
+        crate::http_client::tls_connector().connect(name, io),
+    )
+    .await
+    .map_err(|_| "TLS timed out")?
+    .map_err(|e| format!("TLS: {e}"))
 }
 
 pub async fn send(url: &SmtpUrl, mail: &Mail) -> Result<(), String> {

@@ -99,6 +99,19 @@ function showLogin() {
   $("app").hidden = true;
   $("login").hidden = false;
   $("login-name").focus();
+  api("GET", "/api/auth/config").then((c) => {
+    $("oidc-login").hidden = !c.oidc;
+    $("oidc-login").textContent = c.oidc || "";
+  }).catch(() => {});
+}
+
+// Back from a failed company sign-in: show why, once.
+{
+  const q = new URLSearchParams(location.search);
+  if (q.has("login_error")) {
+    $("login-error").textContent = q.get("login_error");
+    history.replaceState(null, "", "/");
+  }
 }
 
 $("login-form").addEventListener("submit", async (ev) => {

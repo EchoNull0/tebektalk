@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use tokio::sync::watch;
 
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 pub const MAX_BODY_CHARS: usize = 8000;
 pub const MAX_DM_MEMBERS: usize = 8;
 /// Distinct reactions on one message.
@@ -113,6 +113,16 @@ pub fn valid_user_name(n: &str) -> bool {
     (1..=32).contains(&n.len())
         && n.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
+/// A user name made from a provider's name or address: lower case, only
+/// the characters user names allow, at most 32.
+pub fn account_name(n: &str) -> String {
+    n.to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(*c))
+        .take(32)
+        .collect()
 }
 
 pub fn valid_channel_name(n: &str) -> bool {
@@ -291,6 +301,79 @@ impl Store {
             row_user,
         )
         .optional()?)
+    }
+
+    // ---- company accounts ----
+
+    /// The local user for a company account, created on first sign-in. A
+    /// new account never takes over an existing local user with the same
+    /// name: the name gets a number instead.
+    pub fn oidc_user(&self, issuer: &str, claims: &Value) -> Result<User> {
+        let sub = claims["sub"].as_str().unwrap_or("");
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let linked: Option<i64> = tx
+            .query_row(
+                "SELECT user_id FROM oidc_links WHERE issuer = ?1 AND subject = ?2",
+                params![issuer, sub],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = linked {
+            // A disabled user stays out (get_user skips them).
+            return get_user(&tx, id);
+        }
+        let wanted = [
+            claims["preferred_username"].as_str(),
+            claims["email"].as_str().and_then(|e| e.split('@').next()),
+            Some("user"),
+        ];
+        let base = wanted
+            .iter()
+            .flatten()
+            .map(|n| account_name(n))
+            .find(|n| !n.is_empty() && !CHANNEL_MENTIONS.contains(&n.as_str()))
+            .unwrap_or_else(|| "user".into());
+        let mut name = base.clone();
+        let mut i = 2;
+        while tx.query_row(
+            "SELECT count(*) FROM users WHERE workspace_id = ?1 AND name = ?2",
+            params![WORKSPACE, name],
+            |r| r.get::<_, i64>(0),
+        )? > 0
+            || CHANNEL_MENTIONS.contains(&name.as_str())
+        {
+            let suffix = format!("-{i}");
+            name = format!("{}{suffix}", &base[..base.len().min(32 - suffix.len())]);
+            i += 1;
+        }
+        let display: String = claims["name"]
+            .as_str()
+            .unwrap_or(&name)
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        let display = if display.is_empty() {
+            name.clone()
+        } else {
+            display
+        };
+        tx.execute(
+            "INSERT INTO users (workspace_id, name, display_name, password_hash, role, created_at)
+             VALUES (?1, ?2, ?3, NULL, 'member', ?4)",
+            params![WORKSPACE, name, display, now()],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO oidc_links (issuer, subject, user_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![issuer, sub, id, now()],
+        )?;
+        let user = get_user(&tx, id)?;
+        let seq = emit(&tx, "user_created", None, None, true, &user.json())?;
+        self.committed(tx, Some(seq))?;
+        Ok(user)
     }
 
     // ---- website inquiries, waiting to be mailed ----
@@ -1410,6 +1493,22 @@ fn migrate(c: &Connection) -> Result<()> {
                 last_error TEXT
             );
             UPDATE meta SET value = '7' WHERE key = 'schema_version';
+            COMMIT;",
+        )?;
+    }
+    if v < 8 {
+        // Company accounts (OpenID Connect): which local user an issuer's
+        // subject is.
+        c.execute_batch(
+            "BEGIN;
+            CREATE TABLE oidc_links (
+                issuer TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                user_id INTEGER NOT NULL REFERENCES users(id),
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (issuer, subject)
+            ) WITHOUT ROWID;
+            UPDATE meta SET value = '8' WHERE key = 'schema_version';
             COMMIT;",
         )?;
     }
