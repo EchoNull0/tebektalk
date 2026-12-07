@@ -45,7 +45,7 @@
     <header><h1 id="channel-title"></h1><span id="channel-members"></span></header>
     <div id="scroller">
       <button id="older" type="button" class="link" hidden>Load older messages</button>
-      <ol id="messages"></ol>
+      <ol id="messages" class="messages"></ol>
     </div>
     <form id="composer" hidden>
       <textarea id="compose" rows="2" placeholder="Message" aria-label="Message"></textarea>
@@ -53,6 +53,17 @@
     </form>
     <div id="join-bar" hidden><button id="join" type="button">Join this channel</button></div>
   </section>
+  <aside id="thread" hidden aria-label="Thread">
+    <header><h2>Thread</h2><button id="thread-close" type="button" class="link" aria-label="Close thread">✕</button></header>
+    <div id="thread-scroller">
+      <ol id="thread-root" class="messages"></ol>
+      <ol id="thread-messages" class="messages"></ol>
+    </div>
+    <form id="thread-composer" hidden>
+      <textarea id="thread-compose" rows="2" placeholder="Reply" aria-label="Reply"></textarea>
+      <button type="submit">Send</button>
+    </form>
+  </aside>
 </div>
 </body>
 </html>

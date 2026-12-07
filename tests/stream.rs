@@ -765,3 +765,475 @@ async fn web_client_is_served_with_a_strict_policy() {
     let (code, _, _) = http(&s.addr, "GET", "/nope.js", None, None, &[]).await;
     assert_eq!(code, 404);
 }
+
+// ---- stage 3: threads, edits, reactions, mentions, read positions ----
+
+async fn call(addr: &str, token: &str, method: &str, path: &str, body: Value) -> (u16, Value) {
+    let b = (method != "GET").then_some(&body);
+    let (st, v, _) = http(addr, method, path, Some(token), b, &[]).await;
+    (st, v)
+}
+
+async fn reply(addr: &str, token: &str, channel: i64, root: i64, body: &str) -> (u16, Value) {
+    call(
+        addr,
+        token,
+        "POST",
+        "/api/messages",
+        json!({"channel_id": channel, "thread_root": root, "body": body}),
+    )
+    .await
+}
+
+/// Two members of a public channel, plus an outsider; returns tokens and ids.
+async fn three(s: &Server, private: bool) -> (String, String, String, i64, i64) {
+    add_user(&s.store, "ana", Role::Member);
+    add_user(&s.store, "ben", Role::Member);
+    add_user(&s.store, "cat", Role::Member);
+    let (ta, _) = login(&s.addr, "ana").await;
+    let (tb, bid) = login(&s.addr, "ben").await;
+    let (tc, _) = login(&s.addr, "cat").await;
+    let ch = new_channel(&s.addr, &ta, "general", private).await;
+    let (st, _) = call(
+        &s.addr,
+        &ta,
+        "POST",
+        &format!("/api/channels/{ch}/members"),
+        json!({"user_id": bid}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    (ta, tb, tc, ch, bid)
+}
+
+#[tokio::test]
+async fn thread_replies_stay_out_of_the_channel_and_update_the_root() {
+    let s = start().await;
+    let (ta, tb, tc, ch, _) = three(&s, true).await;
+    let mut ws = connect(&s.addr, &tb, None).await;
+    next_json(&mut ws).await.unwrap();
+
+    let (_, root) = post(&s.addr, &ta, ch, "question", None).await;
+    let rid = root["id"].as_i64().unwrap();
+    assert_eq!(root["reply_count"], 0);
+    let (st, r1) = reply(&s.addr, &tb, ch, rid, "answer").await;
+    assert_eq!(st, 201, "{r1}");
+    assert_eq!(r1["thread_root"], rid);
+
+    let posted = next_kind(&mut ws, "message_posted").await.unwrap(); // the root
+    assert_eq!(posted["data"]["body"], "question");
+    let posted = next_kind(&mut ws, "message_posted").await.unwrap();
+    assert_eq!(posted["data"]["thread_root"], rid);
+    let upd = next_kind(&mut ws, "message_updated").await.unwrap();
+    assert_eq!(upd["data"]["id"], rid);
+    assert_eq!(upd["data"]["reply_count"], 1);
+    assert!(upd["seq"].as_i64() > posted["seq"].as_i64());
+
+    // The channel lists top-level messages only; the thread has both.
+    let (_, list) = call(
+        &s.addr,
+        &ta,
+        "GET",
+        &format!("/api/channels/{ch}/messages"),
+        json!({}),
+    )
+    .await;
+    let bodies: Vec<&str> = list["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["body"].as_str().unwrap())
+        .collect();
+    assert_eq!(bodies, ["question"]);
+    assert_eq!(list["messages"][0]["reply_count"], 1);
+    let rr = r1["id"].as_i64().unwrap();
+    for id in [rid, rr] {
+        let (st, t) = call(
+            &s.addr,
+            &ta,
+            "GET",
+            &format!("/api/messages/{id}/thread"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(t["root"]["id"], rid);
+        assert_eq!(t["replies"][0]["body"], "answer");
+    }
+
+    // One level only; the root must be in the same channel.
+    let (st, _) = reply(&s.addr, &ta, ch, rr, "nested").await;
+    assert_eq!(st, 400);
+    let other = new_channel(&s.addr, &ta, "other", false).await;
+    let (st, _) = reply(&s.addr, &ta, other, rid, "elsewhere").await;
+    assert_eq!(st, 404);
+    let (st, _) = reply(&s.addr, &ta, ch, 999_999, "nowhere").await;
+    assert_eq!(st, 404);
+    // An outsider cannot read or reply to a private thread.
+    let (st, _) = call(
+        &s.addr,
+        &tc,
+        "GET",
+        &format!("/api/messages/{rid}/thread"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 404);
+    let (st, _) = reply(&s.addr, &tc, ch, rid, "hi").await;
+    assert_eq!(st, 404);
+    // A deleted root takes no new replies, but its thread is kept.
+    let (st, _) = call(
+        &s.addr,
+        &ta,
+        "POST",
+        &format!("/api/messages/{rid}/delete"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _) = reply(&s.addr, &tb, ch, rid, "late").await;
+    assert_eq!(st, 400);
+    let (_, t) = call(
+        &s.addr,
+        &ta,
+        "GET",
+        &format!("/api/messages/{rid}/thread"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(t["root"]["deleted"], true);
+    assert_eq!(t["replies"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn only_the_author_edits_and_deletion_leaves_a_trace() {
+    let s = start().await;
+    let (ta, tb, tc, ch, _) = three(&s, false).await;
+    add_user(&s.store, "root", Role::Admin);
+    let (tr, _) = login(&s.addr, "root").await;
+    call(
+        &s.addr,
+        &tr,
+        "POST",
+        &format!("/api/channels/{ch}/join"),
+        json!({}),
+    )
+    .await;
+    let mut ws = connect(&s.addr, &tb, None).await;
+    next_json(&mut ws).await.unwrap();
+
+    let (_, m) = post(&s.addr, &ta, ch, "teh typo", None).await;
+    let id = m["id"].as_i64().unwrap();
+    let edit = |t: String, body: &'static str| {
+        let addr = s.addr.clone();
+        async move {
+            call(
+                &addr,
+                &t,
+                "POST",
+                &format!("/api/messages/{id}/edit"),
+                json!({"body": body}),
+            )
+            .await
+        }
+    };
+    assert_eq!(edit(tb.clone(), "hijack").await.0, 403);
+    assert_eq!(
+        edit(tr.clone(), "admin edit").await.0,
+        403,
+        "admins delete, they do not rewrite"
+    );
+    assert_eq!(edit(tc.clone(), "outsider").await.0, 404, "not a member");
+    assert_eq!(edit(ta.clone(), "   ").await.0, 400);
+    let (st, e) = edit(ta.clone(), "the typo").await;
+    assert_eq!(st, 200);
+    assert_eq!(e["body"], "the typo");
+    assert!(e["edited_at"].is_i64());
+    let upd = next_kind(&mut ws, "message_updated").await.unwrap();
+    assert_eq!(upd["data"]["body"], "the typo");
+
+    // Another member cannot delete; an admin can.
+    let del = |t: String| {
+        let addr = s.addr.clone();
+        async move {
+            call(
+                &addr,
+                &t,
+                "POST",
+                &format!("/api/messages/{id}/delete"),
+                json!({}),
+            )
+            .await
+        }
+    };
+    call(
+        &s.addr,
+        &tb,
+        "POST",
+        &format!("/api/messages/{id}/reactions"),
+        json!({"emoji": "👍"}),
+    )
+    .await;
+    assert_eq!(del(tb.clone()).await.0, 403);
+    let (st, d) = del(tr.clone()).await;
+    assert_eq!(st, 200);
+    assert_eq!(d["deleted"], true);
+    assert_eq!(d["body"], "");
+    assert_eq!(d["reactions"], json!([]));
+    let upd = next_kind(&mut ws, "message_updated").await.unwrap(); // the reaction
+    assert_eq!(upd["data"]["reactions"][0]["emoji"], "👍");
+    let upd = next_kind(&mut ws, "message_updated").await.unwrap();
+    assert_eq!(upd["data"]["deleted"], true);
+    assert_eq!(
+        upd["data"]["body"], "",
+        "the old text does not travel in the event"
+    );
+    assert_eq!(del(ta.clone()).await.0, 200, "deleting twice is harmless");
+    assert_eq!(edit(ta.clone(), "revive").await.0, 409);
+    // The trace stays in history, in place.
+    let (_, list) = call(
+        &s.addr,
+        &tb,
+        "GET",
+        &format!("/api/channels/{ch}/messages"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(list["messages"][0]["deleted"], true);
+    // Neither the old nor the edited text lives on in the event log, which
+    // a resuming client would replay.
+    let log = s
+        .store
+        .events_since(&s.store.user(1).unwrap(), 0, 10_000)
+        .unwrap();
+    let text = serde_json::to_string(&log).unwrap();
+    assert!(!text.contains("typo"), "{text}");
+    let mut ws = connect(&s.addr, &tb, Some(0)).await;
+    next_json(&mut ws).await.unwrap();
+    let replay = next_kind(&mut ws, "message_posted").await.unwrap();
+    assert_eq!(replay["data"]["deleted"], true);
+}
+
+#[tokio::test]
+async fn reactions_toggle_per_person_and_are_limited() {
+    let s = start().await;
+    let (ta, tb, tc, ch, bid) = three(&s, true).await;
+    let (_, m) = post(&s.addr, &ta, ch, "lunch?", None).await;
+    let id = m["id"].as_i64().unwrap();
+    let react = |t: String, emoji: String, add: bool| {
+        let addr = s.addr.clone();
+        async move {
+            call(
+                &addr,
+                &t,
+                "POST",
+                &format!("/api/messages/{id}/reactions"),
+                json!({"emoji": emoji, "add": add}),
+            )
+            .await
+        }
+    };
+    react(ta.clone(), "👍".into(), true).await;
+    react(tb.clone(), "👍".into(), true).await;
+    let (st, v) = react(tb.clone(), "👍".into(), true).await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        v["reactions"],
+        json!([{"emoji": "👍", "users": [1, bid]}]),
+        "adding twice counts once"
+    );
+    let (_, v) = react(tb.clone(), ":tada:".into(), true).await;
+    assert_eq!(
+        v["reactions"][1],
+        json!({"emoji": ":tada:", "users": [bid]})
+    );
+    let (_, v) = react(tb.clone(), "👍".into(), false).await;
+    assert_eq!(v["reactions"][0], json!({"emoji": "👍", "users": [1]}));
+    let (_, v) = react(ta.clone(), "👍".into(), false).await;
+    assert_eq!(v["reactions"], json!([{"emoji": ":tada:", "users": [bid]}]));
+    assert_eq!(
+        react(tc.clone(), "👍".into(), true).await.0,
+        404,
+        "outsider"
+    );
+    for bad in ["", "two words", "x\n", &"a".repeat(65)] {
+        assert_eq!(
+            react(ta.clone(), bad.to_string(), true).await.0,
+            400,
+            "{bad:?}"
+        );
+    }
+    for i in 0..23 {
+        assert_eq!(react(ta.clone(), format!(":e{i}:"), true).await.0, 200);
+    }
+    assert_eq!(
+        react(ta.clone(), ":one-too-many:".into(), true).await.0,
+        400
+    );
+    assert_eq!(
+        react(tb.clone(), ":e0:".into(), true).await.0,
+        200,
+        "joining an existing one is fine"
+    );
+}
+
+#[tokio::test]
+async fn mentions_and_unread_counts_follow_the_read_position() {
+    let s = start().await;
+    let (ta, tb, _tc, ch, bid) = three(&s, false).await;
+    let unread = |t: String| {
+        let addr = s.addr.clone();
+        async move {
+            let (_, st) = call(&addr, &t, "GET", "/api/state", json!({})).await;
+            let c = st["channels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == ch)
+                .unwrap()
+                .clone();
+            (
+                c["unread"].as_i64().unwrap(),
+                c["mentions"].as_i64().unwrap(),
+                c["last_read"].as_i64().unwrap(),
+            )
+        }
+    };
+    let (_, m1) = post(&s.addr, &ta, ch, "hello all", None).await;
+    let (_, m2) = post(
+        &s.addr,
+        &ta,
+        ch,
+        "@Ben, can you look? cc @cat. ana@example.com",
+        None,
+    )
+    .await;
+    assert_eq!(
+        m2["mentions"],
+        json!([bid]),
+        "cat is not in the channel; an e-mail is not a mention"
+    );
+    let (_, m3) = post(&s.addr, &ta, ch, "deploy at 5, @here.", None).await;
+    assert_eq!(m3["mention_channel"], true);
+    let root = m1["id"].as_i64().unwrap();
+    let (_, r) = reply(&s.addr, &ta, ch, root, "and you, @ben.").await;
+    assert_eq!(
+        r["mentions"],
+        json!([bid]),
+        "a trailing full stop is not part of the name"
+    );
+    post(&s.addr, &ta, ch, "@ana talking to myself", None).await;
+
+    // ben: 4 top-level messages, 3 mentioning him (one is a reply).
+    assert_eq!(unread(tb.clone()).await, (4, 3, 0));
+    // ana's own posts are never unread for her, and moved her position.
+    let (ua, ma, la) = unread(ta.clone()).await;
+    assert_eq!((ua, ma), (0, 0));
+    assert!(la > 0);
+
+    let mut wa = connect(&s.addr, &ta, None).await;
+    next_json(&mut wa).await.unwrap();
+    let mut wb = connect(&s.addr, &tb, None).await;
+    next_json(&mut wb).await.unwrap();
+    let mid = m2["id"].as_i64().unwrap();
+    let (st, p) = call(
+        &s.addr,
+        &tb,
+        "POST",
+        &format!("/api/channels/{ch}/read"),
+        json!({"message_id": mid}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        (p["unread"].as_i64(), p["mentions"].as_i64()),
+        (Some(2), Some(2))
+    );
+    let ev = next_kind(&mut wb, "read_updated").await.unwrap();
+    assert_eq!(ev["data"]["last_read"], mid);
+    assert!(
+        drain(&mut wa, 300)
+            .await
+            .iter()
+            .all(|e| e["kind"] != "read_updated"),
+        "nobody else learns where ben has read to"
+    );
+
+    // Never backwards; never past the newest message.
+    let (_, p) = call(
+        &s.addr,
+        &tb,
+        "POST",
+        &format!("/api/channels/{ch}/read"),
+        json!({"message_id": 1}),
+    )
+    .await;
+    assert_eq!(p["last_read"], mid);
+    let (_, p) = call(
+        &s.addr,
+        &tb,
+        "POST",
+        &format!("/api/channels/{ch}/read"),
+        json!({"message_id": i64::MAX}),
+    )
+    .await;
+    assert_eq!(
+        (p["unread"].as_i64(), p["mentions"].as_i64()),
+        (Some(0), Some(0))
+    );
+    let newest = p["last_read"].as_i64().unwrap();
+    let (_, m) = post(&s.addr, &ta, ch, "one more", None).await;
+    assert_eq!(m["id"].as_i64().unwrap(), newest + 1);
+    assert_eq!(unread(tb.clone()).await, (1, 0, newest));
+
+    // Editing a mention in or out changes the count; deleting removes it.
+    let mid = m["id"].as_i64().unwrap();
+    call(
+        &s.addr,
+        &ta,
+        "POST",
+        &format!("/api/messages/{mid}/edit"),
+        json!({"body": "one more, @ben"}),
+    )
+    .await;
+    assert_eq!(unread(tb.clone()).await.1, 1);
+    call(
+        &s.addr,
+        &ta,
+        "POST",
+        &format!("/api/messages/{mid}/delete"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(unread(tb.clone()).await, (0, 0, newest));
+
+    // Not a member: no read position to move.
+    let (tc2, _) = login(&s.addr, "cat").await;
+    let (st, _) = call(
+        &s.addr,
+        &tc2,
+        "POST",
+        &format!("/api/channels/{ch}/read"),
+        json!({"message_id": 1}),
+    )
+    .await;
+    assert_eq!(st, 404);
+}
+
+#[test]
+fn mention_parsing() {
+    use tebektalk::store::parse_mentions;
+    assert_eq!(
+        parse_mentions("hi @ana and @Ben_2!"),
+        (vec!["ana".to_string(), "ben_2".to_string()], false)
+    );
+    assert_eq!(parse_mentions("a@b.com @ end@"), (vec![], false));
+    assert_eq!(
+        parse_mentions("(@all) 안녕@ana"),
+        (vec!["ana".to_string()], true)
+    );
+    assert_eq!(
+        parse_mentions("@ana @ana."),
+        (vec!["ana".to_string(), "ana.".to_string()], false)
+    );
+}

@@ -192,9 +192,46 @@ impl Api {
                     return Response::error(400, "body: string required");
                 };
                 let nonce = body["nonce"].as_str();
+                let root = match &body["thread_root"] {
+                    Value::Null => None,
+                    v => match v.as_i64() {
+                        Some(r) => Some(r),
+                        None => return Response::error(400, "thread_root: message id"),
+                    },
+                };
                 self.store
-                    .post_message(&user, channel, text, nonce)
+                    .post(&user, channel, root, text, nonce)
                     .map(|(msg, created)| (if created { 201 } else { 200 }, msg))
+            }
+            (["api", "messages", id, "edit"], "POST") => {
+                let Some(text) = body["body"].as_str() else {
+                    return Response::error(400, "body: string required");
+                };
+                self.store
+                    .edit_message(&user, parse_id(id), text)
+                    .map(|m| (200, m))
+            }
+            (["api", "messages", id, "delete"], "POST") => self
+                .store
+                .delete_message(&user, parse_id(id))
+                .map(|m| (200, m)),
+            (["api", "messages", id, "reactions"], "POST") => {
+                let emoji = body["emoji"].as_str().unwrap_or("");
+                let add = body["add"].as_bool().unwrap_or(true);
+                self.store
+                    .react(&user, parse_id(id), emoji, add)
+                    .map(|m| (200, m))
+            }
+            (["api", "messages", id, "thread"], "GET") => {
+                self.store.thread(&user, parse_id(id)).map(|t| (200, t))
+            }
+            (["api", "channels", id, "read"], "POST") => {
+                let Some(mid) = body["message_id"].as_i64() else {
+                    return Response::error(400, "message_id: number required");
+                };
+                self.store
+                    .mark_read(&user, parse_id(id), mid)
+                    .map(|p| (200, p))
             }
             _ => return Response::error(404, "no such endpoint"),
         };

@@ -13,9 +13,14 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use tokio::sync::watch;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 pub const MAX_BODY_CHARS: usize = 8000;
 pub const MAX_DM_MEMBERS: usize = 8;
+/// Distinct reactions on one message.
+pub const MAX_REACTIONS: usize = 24;
+pub const MAX_THREAD_REPLIES: usize = 1000;
+/// Names that mention everyone in the channel; no user may take them.
+pub const CHANNEL_MENTIONS: [&str; 3] = ["channel", "here", "all"];
 pub const SESSION_SECS: i64 = 30 * 86400;
 const WORKSPACE: i64 = 1;
 
@@ -162,6 +167,11 @@ impl Store {
             return Err(Error::Invalid(
                 "user name: 1-32 of a-z 0-9 . _ -".to_string(),
             ));
+        }
+        if CHANNEL_MENTIONS.contains(&name) {
+            return Err(Error::Invalid(format!(
+                "user name: {name} is reserved (@{name} mentions the channel)"
+            )));
         }
         let display = if display_name.trim().is_empty() {
             name.to_string()
@@ -436,15 +446,19 @@ impl Store {
         body: &str,
         nonce: Option<&str>,
     ) -> Result<(Value, bool)> {
-        let body = body.trim_end();
-        if body.trim().is_empty() {
-            return Err(Error::Invalid("empty message".to_string()));
-        }
-        if body.chars().count() > MAX_BODY_CHARS {
-            return Err(Error::Invalid(format!(
-                "message longer than {MAX_BODY_CHARS} characters"
-            )));
-        }
+        self.post(actor, channel_id, None, body, nonce)
+    }
+
+    /// Posts a message, or a reply in the thread under `thread_root`.
+    pub fn post(
+        &self,
+        actor: &User,
+        channel_id: i64,
+        thread_root: Option<i64>,
+        body: &str,
+        nonce: Option<&str>,
+    ) -> Result<(Value, bool)> {
+        let body = check_body(body)?;
         if let Some(n) = nonce
             && !(1..=64).contains(&n.len())
         {
@@ -474,11 +488,39 @@ impl Store {
                 return Ok((message_json(&tx, mid)?, false));
             }
         }
+        if let Some(root) = thread_root {
+            // One level of threads: the root is a live top-level message of
+            // this channel.
+            let ok: Option<(i64, Option<i64>, Option<i64>)> = tx
+                .query_row(
+                    "SELECT channel_id, thread_root, deleted_at FROM messages WHERE id = ?1",
+                    [root],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            match ok {
+                Some((cid, None, None)) if cid == channel_id => {}
+                Some((cid, _, _)) if cid == channel_id => {
+                    return Err(Error::Invalid(
+                        "replies go under a top-level message that is not deleted".to_string(),
+                    ));
+                }
+                _ => return Err(Error::NotFound),
+            }
+        }
+        let (mention_names, mention_all) = parse_mentions(body);
         tx.execute(
-            "INSERT INTO messages (channel_id, user_id, body, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![channel_id, actor.id, body, now_ms()],
+            "INSERT INTO messages (channel_id, user_id, body, created_at, thread_root, mention_channel)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![channel_id, actor.id, body, now_ms(), thread_root, mention_all],
         )?;
         let mid = tx.last_insert_rowid();
+        set_mentions(&tx, mid, channel_id, &mention_names)?;
+        // Posting means having read the channel up to here.
+        tx.execute(
+            "UPDATE members SET last_read = max(last_read, ?1) WHERE channel_id = ?2 AND user_id = ?3",
+            params![mid, channel_id, actor.id],
+        )?;
         if let Some(n) = nonce {
             tx.execute(
                 "INSERT INTO nonces (user_id, nonce, message_id, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -497,11 +539,162 @@ impl Store {
             "UPDATE events SET data = ?1 WHERE seq = ?2",
             params![msg.to_string(), seq],
         )?;
-        self.committed(tx, Some(seq))?;
+        let mut last = seq;
+        if let Some(root) = thread_root {
+            // The root's reply count changed.
+            last = emit_message_updated(&tx, root)?;
+        }
+        self.committed(tx, Some(last))?;
         Ok((msg, true))
     }
 
-    /// Newest first, older than `before` (a message id) when given.
+    /// Replaces the text of the actor's own message.
+    pub fn edit_message(&self, actor: &User, message_id: i64, body: &str) -> Result<Value> {
+        let body = check_body(body)?;
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let m = visible_message(&tx, actor, message_id)?;
+        if m.user_id != actor.id {
+            return Err(Error::Forbidden);
+        }
+        if m.deleted {
+            return Err(Error::Conflict("message was deleted".to_string()));
+        }
+        let (names, all) = parse_mentions(body);
+        tx.execute(
+            "UPDATE messages SET body = ?1, edited_at = ?2, mention_channel = ?3 WHERE id = ?4",
+            params![body, now_ms(), all, message_id],
+        )?;
+        set_mentions(&tx, message_id, m.channel_id, &names)?;
+        scrub_events(&tx, message_id, m.channel_id)?;
+        let seq = emit_message_updated(&tx, message_id)?;
+        let msg = message_json(&tx, message_id)?;
+        self.committed(tx, Some(seq))?;
+        Ok(msg)
+    }
+
+    /// Deletes the text, reactions and mentions of a message, leaving a
+    /// trace in its place (replies under it stay). The author or an admin.
+    pub fn delete_message(&self, actor: &User, message_id: i64) -> Result<Value> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let m = visible_message(&tx, actor, message_id)?;
+        if m.user_id != actor.id && actor.role != Role::Admin {
+            return Err(Error::Forbidden);
+        }
+        if m.deleted {
+            return message_json(&tx, message_id);
+        }
+        tx.execute(
+            "UPDATE messages SET body = '', deleted_at = ?1, mention_channel = 0 WHERE id = ?2",
+            params![now_ms(), message_id],
+        )?;
+        tx.execute("DELETE FROM reactions WHERE message_id = ?1", [message_id])?;
+        tx.execute("DELETE FROM mentions WHERE message_id = ?1", [message_id])?;
+        scrub_events(&tx, message_id, m.channel_id)?;
+        let seq = emit_message_updated(&tx, message_id)?;
+        let msg = message_json(&tx, message_id)?;
+        self.committed(tx, Some(seq))?;
+        Ok(msg)
+    }
+
+    /// Adds or removes the actor's reaction. Idempotent either way.
+    pub fn react(&self, actor: &User, message_id: i64, emoji: &str, add: bool) -> Result<Value> {
+        if emoji.is_empty()
+            || emoji.len() > 64
+            || emoji.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(Error::Invalid(
+                "emoji: 1-64 bytes without spaces".to_string(),
+            ));
+        }
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let m = visible_message(&tx, actor, message_id)?;
+        if m.deleted {
+            return Err(Error::Conflict("message was deleted".to_string()));
+        }
+        let changed = if add {
+            let distinct: i64 = tx.query_row(
+                "SELECT count(DISTINCT emoji) FROM reactions WHERE message_id = ?1 AND emoji != ?2",
+                params![message_id, emoji],
+                |r| r.get(0),
+            )?;
+            if distinct as usize >= MAX_REACTIONS {
+                return Err(Error::Invalid(format!(
+                    "at most {MAX_REACTIONS} different reactions on a message"
+                )));
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO reactions (message_id, emoji, user_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![message_id, emoji, actor.id, now_ms()],
+            )?
+        } else {
+            tx.execute(
+                "DELETE FROM reactions WHERE message_id = ?1 AND emoji = ?2 AND user_id = ?3",
+                params![message_id, emoji, actor.id],
+            )?
+        };
+        if changed == 0 {
+            return message_json(&tx, message_id);
+        }
+        let seq = emit_message_updated(&tx, message_id)?;
+        let msg = message_json(&tx, message_id)?;
+        self.committed(tx, Some(seq))?;
+        Ok(msg)
+    }
+
+    /// Moves the actor's read position in a channel forward (never back) to
+    /// `message_id`, capped at the channel's newest message. The actor's
+    /// other devices get a `read_updated` event.
+    pub fn mark_read(&self, actor: &User, channel_id: i64, message_id: i64) -> Result<Value> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        channel_kind(&tx, channel_id)?;
+        if !is_member(&tx, channel_id, actor.id)? {
+            return Err(Error::NotFound);
+        }
+        let newest: i64 = tx.query_row(
+            "SELECT coalesce(max(id), 0) FROM messages WHERE channel_id = ?1",
+            [channel_id],
+            |r| r.get(0),
+        )?;
+        let target = message_id.min(newest);
+        let changed = tx.execute(
+            "UPDATE members SET last_read = ?1 WHERE channel_id = ?2 AND user_id = ?3 AND last_read < ?1",
+            params![target, channel_id, actor.id],
+        )?;
+        let pos = read_position(&tx, channel_id, actor.id)?;
+        if changed == 0 {
+            return Ok(pos);
+        }
+        // Addressed to the actor alone: no channel id on the event, or every
+        // member would see it.
+        let seq = emit(&tx, "read_updated", None, Some(actor.id), false, &pos)?;
+        self.committed(tx, Some(seq))?;
+        Ok(pos)
+    }
+
+    /// A thread: its root and replies, oldest first. Given a reply, the
+    /// thread it belongs to.
+    pub fn thread(&self, actor: &User, message_id: i64) -> Result<Value> {
+        let c = self.lock();
+        let m = readable_message(&c, actor, message_id)?;
+        let root = m.thread_root.unwrap_or(message_id);
+        let mut st =
+            c.prepare("SELECT id FROM messages WHERE thread_root = ?1 ORDER BY id LIMIT ?2")?;
+        let ids: Vec<i64> = st
+            .query_map(params![root, MAX_THREAD_REPLIES as i64], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        let replies = ids
+            .into_iter()
+            .map(|id| message_json(&c, id))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(json!({"root": message_json(&c, root)?, "replies": replies}))
+    }
+
+    /// Top-level messages, newest first, older than `before` (a message id)
+    /// when given. Replies are fetched with `thread`.
     pub fn messages(
         &self,
         actor: &User,
@@ -510,14 +703,12 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<Value>> {
         let c = self.lock();
-        let kind = channel_kind(&c, channel_id)?;
-        let member = is_member(&c, channel_id, actor.id)?;
-        let may_read = member || (kind == "public" && actor.role != Role::Guest);
-        if !may_read {
+        if !may_read(&c, actor, channel_id)? {
             return Err(Error::NotFound);
         }
         let mut st = c.prepare(
-            "SELECT id FROM messages WHERE channel_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
+            "SELECT id FROM messages WHERE channel_id = ?1 AND thread_root IS NULL AND id < ?2
+             ORDER BY id DESC LIMIT ?3",
         )?;
         let ids: Vec<i64> = st
             .query_map(
@@ -556,7 +747,14 @@ impl Store {
         let mut channels = Vec::new();
         for id in ids {
             let mut ch = channel_json(&c, id)?;
-            ch["member"] = json!(is_member(&c, id, actor.id)?);
+            let member = is_member(&c, id, actor.id)?;
+            ch["member"] = json!(member);
+            if member {
+                let pos = read_position(&c, id, actor.id)?;
+                for k in ["last_read", "unread", "mentions"] {
+                    ch[k] = pos[k].clone();
+                }
+            }
             channels.push(ch);
         }
         let mut st = c.prepare(
@@ -729,7 +927,212 @@ fn migrate(c: &Connection) -> Result<()> {
             COMMIT;",
         )?;
     }
+    if v < 2 {
+        // Threads, edits, deletions, reactions, mentions, read positions.
+        c.execute_batch(
+            "BEGIN;
+            ALTER TABLE messages ADD COLUMN thread_root INTEGER REFERENCES messages(id);
+            ALTER TABLE messages ADD COLUMN edited_at INTEGER;
+            ALTER TABLE messages ADD COLUMN deleted_at INTEGER;
+            ALTER TABLE messages ADD COLUMN mention_channel INTEGER NOT NULL DEFAULT 0;
+            CREATE INDEX messages_thread ON messages (thread_root, id) WHERE thread_root IS NOT NULL;
+            ALTER TABLE members ADD COLUMN last_read INTEGER NOT NULL DEFAULT 0;
+            CREATE TABLE reactions (
+                id INTEGER PRIMARY KEY,
+                message_id INTEGER NOT NULL REFERENCES messages(id),
+                emoji TEXT NOT NULL,
+                user_id INTEGER NOT NULL REFERENCES users(id),
+                created_at INTEGER NOT NULL,
+                UNIQUE (message_id, emoji, user_id)
+            );
+            CREATE TABLE mentions (
+                user_id INTEGER NOT NULL REFERENCES users(id),
+                message_id INTEGER NOT NULL REFERENCES messages(id),
+                PRIMARY KEY (user_id, message_id)
+            ) WITHOUT ROWID;
+            CREATE INDEX mentions_message ON mentions (message_id);
+            UPDATE meta SET value = '2' WHERE key = 'schema_version';
+            COMMIT;",
+        )?;
+    }
     Ok(())
+}
+
+fn check_body(body: &str) -> Result<&str> {
+    let body = body.trim_end();
+    if body.trim().is_empty() {
+        return Err(Error::Invalid("empty message".to_string()));
+    }
+    if body.chars().count() > MAX_BODY_CHARS {
+        return Err(Error::Invalid(format!(
+            "message longer than {MAX_BODY_CHARS} characters"
+        )));
+    }
+    Ok(body)
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
+}
+
+/// `@name` tokens (lower-cased) and whether the channel is mentioned
+/// (`@channel`, `@here`, `@all`). An `@` right after a name character (as in
+/// an e-mail address) does not start a mention. A trailing `.` is kept here
+/// and dropped during resolution if no user has the longer name.
+pub fn parse_mentions(body: &str) -> (Vec<String>, bool) {
+    let mut names = Vec::new();
+    let mut all = false;
+    let mut prev: Option<char> = None;
+    let mut it = body.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        if c == '@' && !prev.is_some_and(is_name_char) {
+            let start = i + 1;
+            let mut end = start;
+            while let Some(&(j, d)) = it.peek() {
+                if !is_name_char(d) {
+                    break;
+                }
+                end = j + d.len_utf8();
+                prev = Some(d);
+                it.next();
+            }
+            let name = body[start..end].to_ascii_lowercase();
+            let bare = name.trim_end_matches('.');
+            if CHANNEL_MENTIONS.contains(&bare) {
+                all = true;
+            } else if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+            if end > start {
+                continue;
+            }
+        }
+        prev = Some(c);
+    }
+    (names, all)
+}
+
+/// Records which channel members a message mentions (people outside the
+/// channel cannot see it, so mentioning them does nothing).
+fn set_mentions(c: &Connection, message_id: i64, channel_id: i64, names: &[String]) -> Result<()> {
+    c.execute("DELETE FROM mentions WHERE message_id = ?1", [message_id])?;
+    let mut find = c.prepare_cached(
+        "SELECT u.id FROM users u JOIN members m ON m.user_id = u.id AND m.channel_id = ?1
+         WHERE u.workspace_id = ?2 AND u.name = ?3 AND u.disabled = 0",
+    )?;
+    for name in names {
+        let mut id: Option<i64> = None;
+        for candidate in [name.as_str(), name.trim_end_matches('.')] {
+            if candidate.is_empty() {
+                continue;
+            }
+            id = find
+                .query_row(params![channel_id, WORKSPACE, candidate], |r| r.get(0))
+                .optional()?;
+            if id.is_some() {
+                break;
+            }
+        }
+        if let Some(uid) = id {
+            c.execute(
+                "INSERT OR IGNORE INTO mentions (user_id, message_id) VALUES (?1, ?2)",
+                params![uid, message_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The reader's position in a channel and what is unread after it: top-level
+/// messages from others, and messages (replies included) that mention them.
+fn read_position(c: &Connection, channel_id: i64, user_id: i64) -> Result<Value> {
+    let last_read: i64 = c.query_row(
+        "SELECT last_read FROM members WHERE channel_id = ?1 AND user_id = ?2",
+        params![channel_id, user_id],
+        |r| r.get(0),
+    )?;
+    let (unread, mentions): (i64, i64) = c.query_row(
+        "SELECT
+            count(*) FILTER (WHERE m.thread_root IS NULL),
+            count(*) FILTER (WHERE m.mention_channel = 1
+                OR EXISTS (SELECT 1 FROM mentions x WHERE x.user_id = ?2 AND x.message_id = m.id))
+         FROM messages m
+         WHERE m.channel_id = ?1 AND m.id > ?3 AND m.user_id != ?2 AND m.deleted_at IS NULL",
+        params![channel_id, user_id, last_read],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(
+        json!({"channel_id": channel_id, "last_read": last_read, "unread": unread, "mentions": mentions}),
+    )
+}
+
+struct MessageRef {
+    channel_id: i64,
+    user_id: i64,
+    thread_root: Option<i64>,
+    deleted: bool,
+}
+
+fn message_ref(c: &Connection, id: i64) -> Result<MessageRef> {
+    c.query_row(
+        "SELECT channel_id, user_id, thread_root, deleted_at IS NOT NULL FROM messages WHERE id = ?1",
+        [id],
+        |r| {
+            Ok(MessageRef {
+                channel_id: r.get(0)?,
+                user_id: r.get(1)?,
+                thread_root: r.get(2)?,
+                deleted: r.get(3)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or(Error::NotFound)
+}
+
+/// A message in a channel the actor is a member of (needed to change it).
+fn visible_message(c: &Connection, actor: &User, id: i64) -> Result<MessageRef> {
+    let m = message_ref(c, id)?;
+    channel_kind(c, m.channel_id)?;
+    if !is_member(c, m.channel_id, actor.id)? {
+        return Err(Error::NotFound);
+    }
+    Ok(m)
+}
+
+/// A message the actor may read (members, and non-guests in public channels).
+fn readable_message(c: &Connection, actor: &User, id: i64) -> Result<MessageRef> {
+    let m = message_ref(c, id)?;
+    if !may_read(c, actor, m.channel_id)? {
+        return Err(Error::NotFound);
+    }
+    Ok(m)
+}
+
+fn may_read(c: &Connection, actor: &User, channel_id: i64) -> Result<bool> {
+    let kind = channel_kind(c, channel_id)?;
+    Ok(is_member(c, channel_id, actor.id)? || (kind == "public" && actor.role != Role::Guest))
+}
+
+/// After an edit or deletion the old text must not live on in the event
+/// log (a resuming client would still receive it). Earlier events about the
+/// message are rewritten to its current state; clients apply them in order
+/// and end in the same place.
+fn scrub_events(c: &Connection, message_id: i64, channel_id: i64) -> Result<()> {
+    let now = message_json(c, message_id)?;
+    c.execute(
+        "UPDATE events SET data = ?1
+         WHERE channel_id = ?2 AND kind IN ('message_posted', 'message_updated')
+           AND json_extract(data, '$.id') = ?3",
+        params![now.to_string(), channel_id, message_id],
+    )?;
+    Ok(())
+}
+
+fn emit_message_updated(c: &Connection, id: i64) -> Result<i64> {
+    let msg = message_json(c, id)?;
+    let channel_id = msg["channel_id"].as_i64();
+    emit(c, "message_updated", channel_id, None, false, &msg)
 }
 
 fn emit(
@@ -849,8 +1252,12 @@ fn channel_json(c: &Connection, id: i64) -> Result<Value> {
 }
 
 fn message_json(c: &Connection, id: i64) -> Result<Value> {
-    Ok(c.query_row(
-        "SELECT id, channel_id, user_id, body, created_at, seq FROM messages WHERE id = ?1",
+    let mut v = c.query_row(
+        "SELECT id, channel_id, user_id, body, created_at, seq, thread_root, edited_at,
+                deleted_at IS NOT NULL, mention_channel,
+                (SELECT count(*) FROM messages r WHERE r.thread_root = m.id),
+                (SELECT max(created_at) FROM messages r WHERE r.thread_root = m.id)
+         FROM messages m WHERE id = ?1",
         [id],
         |r| {
             Ok(json!({
@@ -860,7 +1267,36 @@ fn message_json(c: &Connection, id: i64) -> Result<Value> {
                 "body": r.get::<_, String>(3)?,
                 "created_at": r.get::<_, i64>(4)?,
                 "seq": r.get::<_, Option<i64>>(5)?,
+                "thread_root": r.get::<_, Option<i64>>(6)?,
+                "edited_at": r.get::<_, Option<i64>>(7)?,
+                "deleted": r.get::<_, bool>(8)?,
+                "mention_channel": r.get::<_, bool>(9)?,
+                "reply_count": r.get::<_, i64>(10)?,
+                "last_reply_at": r.get::<_, Option<i64>>(11)?,
             }))
         },
-    )?)
+    )?;
+    let mut st =
+        c.prepare_cached("SELECT emoji, user_id FROM reactions WHERE message_id = ?1 ORDER BY id")?;
+    // Grouped by emoji, in the order each emoji was first used (ids are
+    // assigned in insertion order; timestamps can tie).
+    let mut reactions: Vec<(String, Vec<i64>)> = Vec::new();
+    for row in st.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+        let (emoji, uid) = row?;
+        match reactions.iter_mut().find(|(e, _)| *e == emoji) {
+            Some((_, users)) => users.push(uid),
+            None => reactions.push((emoji, vec![uid])),
+        }
+    }
+    v["reactions"] = reactions
+        .into_iter()
+        .map(|(emoji, users)| json!({"emoji": emoji, "users": users}))
+        .collect();
+    let mut st =
+        c.prepare_cached("SELECT user_id FROM mentions WHERE message_id = ?1 ORDER BY user_id")?;
+    let mentions: Vec<i64> = st
+        .query_map([id], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    v["mentions"] = json!(mentions);
+    Ok(v)
 }

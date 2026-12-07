@@ -8,8 +8,8 @@ const S = {
   me: null,
   users: new Map(),
   channels: new Map(),
-  messages: new Map(), // channel id -> { list: [], loaded: bool, hasOlder: bool }
-  unread: new Set(),
+  messages: new Map(), // channel id -> { list: [], loaded: bool, hasOlder: bool } (top level only)
+  thread: null, // { root, replies, channel } of the open thread
   current: null,
   seq: 0,
   ws: null,
@@ -77,6 +77,8 @@ async function start() {
   S.users = new Map(st.users.map((u) => [u.id, u]));
   S.channels = new Map(st.channels.map((c) => [c.id, c]));
   S.messages = new Map();
+  if (S.thread && !S.channels.get(S.thread.channel)?.member) closeThread();
+  else if (S.thread) openThread(S.thread.root.id);
   $("login").hidden = true;
   $("app").hidden = false;
   $("me").textContent = S.me.display_name;
@@ -150,7 +152,17 @@ function connect() {
 function apply(ev) {
   const d = ev.data;
   switch (ev.kind) {
-    case "message_posted": addMessages(d.channel_id, [d]); break;
+    case "message_posted":
+      if (d.thread_root) addReply(d); else addMessages(d.channel_id, [d]);
+      break;
+    case "message_updated": updateMessage(d); break;
+    case "read_updated": {
+      const ch = S.channels.get(d.channel_id);
+      if (!ch) break;
+      Object.assign(ch, { last_read: d.last_read, unread: d.unread, mentions: d.mentions });
+      renderSidebar();
+      break;
+    }
     case "channel_created":
     case "member_joined": {
       const ch = d.channel;
@@ -167,6 +179,7 @@ function apply(ev) {
       if (d.user_id === S.me.id) {
         ch.member = false;
         S.messages.delete(ch.id);
+        if (S.thread && S.thread.channel === ch.id) closeThread();
         if (ch.kind !== "public" || S.me.role === "guest") S.channels.delete(ch.id);
         if (S.current === ch.id) openChannel(null);
       }
@@ -199,7 +212,8 @@ function fillList(ul, chans) {
   ul.replaceChildren(...chans.map((c) => {
     const a = el("a", { href: `#c${c.id}`, "data-channel": String(c.id), text: channelTitle(c) });
     if (c.id === S.current) a.classList.add("current");
-    if (S.unread.has(c.id)) a.classList.add("unread");
+    if (c.unread > 0 || c.mentions > 0) a.classList.add("unread");
+    if (c.mentions > 0) a.append(el("span", { class: "badge", text: String(c.mentions), "aria-label": "mentions" }));
     a.addEventListener("click", (e) => { e.preventDefault(); openChannel(c.id); });
     return el("li", {}, a);
   }));
@@ -252,7 +266,6 @@ function renderHeader() {
 
 async function openChannel(id) {
   S.current = id;
-  S.unread.delete(id);
   renderSidebar();
   renderHeader();
   $("messages").replaceChildren();
@@ -265,6 +278,7 @@ async function openChannel(id) {
     await loadOlder(id, true);
   }
   if (!$("composer").hidden) $("compose").focus();
+  markRead(id);
 }
 
 async function loadOlder(id, initial) {
@@ -280,6 +294,7 @@ async function loadOlder(id, initial) {
   }
   box.loaded = true;
   box.hasOlder = res.messages.length === 50;
+  for (const m of res.messages) seen(id, m);
   mergeMessages(box, res.messages);
   if (S.current === id) renderMessages(initial);
 }
@@ -290,28 +305,215 @@ function mergeMessages(box, msgs) {
   box.list.sort((a, b) => a.id - b.id);
 }
 
+function mentionsMe(m) {
+  return m.user_id !== S.me.id && (m.mention_channel || (m.mentions || []).includes(S.me.id));
+}
+
+// Notes the newest message id known in a channel (replies included), which
+// is how far "read" goes when the channel is in view.
+function seen(channelId, m) {
+  const ch = S.channels.get(channelId);
+  if (ch && m.id > (ch.newest || 0)) ch.newest = m.id;
+}
+
+function viewing(channelId) {
+  return channelId === S.current && document.visibilityState === "visible";
+}
+
+// A new message from someone else: unread unless the channel is in view.
+function countUnread(m) {
+  const ch = S.channels.get(m.channel_id);
+  if (!ch || m.user_id === S.me.id || m.id <= (ch.last_read || 0)) return;
+  if (viewing(m.channel_id)) { markRead(m.channel_id); return; }
+  if (!m.thread_root) ch.unread = (ch.unread || 0) + 1;
+  if (mentionsMe(m)) ch.mentions = (ch.mentions || 0) + 1;
+  renderSidebar();
+}
+
 function addMessages(channelId, msgs) {
   const box = S.messages.get(channelId);
   if (box) mergeMessages(box, msgs);
-  if (channelId === S.current) {
-    if (box) renderMessages(false);
-  } else if (msgs.some((m) => m.user_id !== S.me.id)) {
-    S.unread.add(channelId);
-    renderSidebar();
+  for (const m of msgs) {
+    seen(channelId, m);
+    if (m.user_id === S.me.id) {
+      const ch = S.channels.get(channelId);
+      if (ch) ch.last_read = Math.max(ch.last_read || 0, m.id); // the server does the same
+    } else {
+      countUnread(m);
+    }
+  }
+  if (channelId === S.current && box) renderMessages(false);
+}
+
+function addReply(m) {
+  seen(m.channel_id, m);
+  if (m.user_id !== S.me.id) countUnread(m);
+  const t = S.thread;
+  if (t && t.root.id === m.thread_root && !t.replies.some((r) => r.id === m.id)) {
+    t.replies.push(m);
+    t.replies.sort((a, b) => a.id - b.id);
+    renderThread(false);
   }
 }
+
+// An edit, deletion, reaction or new reply count: the event carries the
+// whole message.
+function updateMessage(m) {
+  if (!m.thread_root) {
+    const box = S.messages.get(m.channel_id);
+    const i = box ? box.list.findIndex((x) => x.id === m.id) : -1;
+    if (i >= 0) {
+      box.list[i] = m;
+      if (m.channel_id === S.current) renderMessages(false);
+    }
+  }
+  const t = S.thread;
+  if (!t) return;
+  if (t.root.id === m.id) { t.root = m; renderThread(false); return; }
+  const j = t.replies.findIndex((x) => x.id === m.id);
+  if (j >= 0) { t.replies[j] = m; renderThread(false); }
+}
+
+const reading = new Set(); // channels with a read request in flight
+
+async function markRead(channelId) {
+  const ch = S.channels.get(channelId);
+  if (!ch || !ch.member || !viewing(channelId)) return;
+  if (ch.unread || ch.mentions) { ch.unread = 0; ch.mentions = 0; renderSidebar(); }
+  if (!ch.newest || ch.newest <= (ch.last_read || 0) || reading.has(channelId)) return;
+  reading.add(channelId);
+  try {
+    const p = await api("POST", `/api/channels/${channelId}/read`, { message_id: ch.newest });
+    ch.last_read = p.last_read;
+  } catch (_) { /* tried again on the next message or visit */ }
+  reading.delete(channelId);
+  if (ch.newest > (ch.last_read || 0)) markRead(channelId);
+}
+
+document.addEventListener("visibilitychange", () => markRead(S.current));
 
 function fmtTime(ms) {
   const d = new Date(ms);
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
-function messageItem(m, extraClass) {
+const MENTION = /(^|[^A-Za-z0-9._-])@([A-Za-z0-9._-]+)/g;
+const CHANNEL_WORDS = ["channel", "here", "all"];
+
+// Message text with mentions marked. Built from text nodes and spans only.
+function bodyNodes(m) {
+  const names = new Set((m.mentions || []).map((id) => S.users.get(id)?.name).filter(Boolean));
+  const out = [];
+  let last = 0;
+  for (const x of m.body.matchAll(MENTION)) {
+    const start = x.index + x[1].length;
+    let word = x[2].toLowerCase();
+    if (!names.has(word)) word = word.replace(/\.+$/, "");
+    const hit = names.has(word) || (m.mention_channel && CHANNEL_WORDS.includes(word));
+    if (!hit) continue;
+    const end = start + 1 + word.length;
+    out.push(m.body.slice(last, start));
+    const me = word === S.me.name || CHANNEL_WORDS.includes(word);
+    out.push(el("span", { class: me ? "mention me" : "mention", text: m.body.slice(start, end) }));
+    last = end;
+  }
+  out.push(m.body.slice(last));
+  return out;
+}
+
+const QUICK_REACTIONS = ["👍", "❤️", "😂", "🎉", "👀", "✅"];
+
+function button(text, cls, onClick, label) {
+  const b = el("button", { type: "button", class: cls, text });
+  if (label) b.setAttribute("aria-label", label);
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+async function act(method, path, body) {
+  try {
+    return await api(method, path, body);
+  } catch (e) {
+    alert(e.message);
+    return null;
+  }
+}
+
+function react(m, emoji, add) {
+  return act("POST", `/api/messages/${m.id}/reactions`, { emoji, add }).then((r) => r && updateMessage(r));
+}
+
+function messageItem(m, extraClass, inThread) {
   const li = el("li", { "data-id": String(m.id ?? ""), class: extraClass || "" },
     el("span", { class: "who", text: userName(m.user_id) }),
-    el("time", { datetime: new Date(m.created_at).toISOString(), text: fmtTime(m.created_at) }),
-    el("div", { class: "body", text: m.body }));
+    el("time", { datetime: new Date(m.created_at).toISOString(), text: fmtTime(m.created_at) }));
+  if (m.edited_at && !m.deleted) li.append(el("span", { class: "edited", text: "(edited)" }));
+  if (m.deleted) {
+    li.classList.add("deleted");
+    li.append(el("div", { class: "body", text: "This message was deleted." }));
+  } else {
+    li.append(el("div", { class: "body" }, ...bodyNodes(m)));
+    if (mentionsMe(m)) li.classList.add("mentions-me");
+  }
+  if (m.id == null) return li; // not sent yet
+  if (m.reactions && m.reactions.length) {
+    li.append(el("div", { class: "reactions" }, ...m.reactions.map((r) => {
+      const mine = r.users.includes(S.me.id);
+      const b = button(`${r.emoji} ${r.users.length}`, mine ? "reaction mine" : "reaction",
+        () => react(m, r.emoji, !mine));
+      b.title = r.users.map(userName).join(", ");
+      b.setAttribute("aria-pressed", String(mine));
+      return b;
+    })));
+  }
+  if (!inThread && m.reply_count > 0) {
+    const n = m.reply_count;
+    li.append(button(`${n} repl${n === 1 ? "y" : "ies"}`, "link replies", () => openThread(m.id)));
+  }
+  if (m.deleted || !S.channels.get(m.channel_id)?.member) return li;
+  const actions = el("span", { class: "actions" });
+  const picker = el("span", { class: "picker", hidden: "" },
+    ...QUICK_REACTIONS.map((e) => button(e, "pick", () => { picker.hidden = true; react(m, e, true); }, `React ${e}`)));
+  actions.append(button("☺", "link react", () => { picker.hidden = !picker.hidden; }, "Add reaction"), picker);
+  if (!inThread) actions.append(button("Reply", "link reply", () => openThread(m.id)));
+  if (m.user_id === S.me.id) actions.append(button("Edit", "link edit", () => startEdit(li, m)));
+  if (m.user_id === S.me.id || S.me.role === "admin") {
+    actions.append(button("Delete", "link delete", async () => {
+      if (!confirm("Delete this message?")) return;
+      const r = await act("POST", `/api/messages/${m.id}/delete`, {});
+      if (r) updateMessage(r);
+    }));
+  }
+  li.append(actions);
   return li;
+}
+
+function startEdit(li, m) {
+  const body = li.querySelector(".body");
+  const ta = el("textarea", { class: "edit-box", rows: "2", "aria-label": "Edit message" });
+  ta.value = m.body;
+  const form = el("form", { class: "edit" }, ta,
+    el("button", { type: "submit", text: "Save" }),
+    button("Cancel", "link", () => { form.replaceWith(body); redraw(); }));
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    if (ta.value.trim() === m.body.trim()) { form.replaceWith(body); redraw(); return; }
+    const r = await act("POST", `/api/messages/${m.id}/edit`, { body: ta.value });
+    if (!r) return; // keep the text so it can be fixed or copied
+    form.replaceWith(body);
+    updateMessage(r);
+  });
+  ta.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") { form.replaceWith(body); redraw(); }
+    else if (isSendKey(ev)) { ev.preventDefault(); form.requestSubmit(); }
+  });
+  body.replaceWith(form);
+  ta.focus();
+}
+
+function redraw() {
+  if (S.current != null && S.messages.get(S.current)) renderMessages(false);
+  renderThread(false);
 }
 
 function renderMessages(toBottom) {
@@ -319,6 +521,8 @@ function renderMessages(toBottom) {
   const nearBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 80;
   const box = S.messages.get(S.current);
   const pending = [...$("messages").querySelectorAll("li.pending, li.failed")];
+  const editing = $("messages").querySelector("form.edit");
+  if (editing) return; // do not throw away an edit in progress; redrawn after
   $("messages").replaceChildren(...box.list.map((m) => messageItem(m)), ...pending);
   $("older").hidden = !box.hasOlder;
   if (toBottom || nearBottom) sc.scrollTop = sc.scrollHeight;
@@ -346,41 +550,91 @@ function newNonce() {
   return [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
 }
 
-async function send(channelId, body, nonce, li) {
+async function send(channelId, root, body, nonce, li) {
   li.className = "pending";
   try {
-    const m = await api("POST", "/api/messages", { channel_id: channelId, body, nonce });
+    const m = await api("POST", "/api/messages", { channel_id: channelId, thread_root: root, body, nonce });
     li.remove();
-    addMessages(channelId, [m]);
+    if (root) addReply(m); else addMessages(channelId, [m]);
   } catch (e) {
     li.className = "failed";
     const retry = el("button", { type: "button", class: "link", text: "Retry" });
     const note = el("span", { class: "error", text: `Not sent: ${e.message} ` });
-    retry.addEventListener("click", () => { note.remove(); retry.remove(); send(channelId, body, nonce, li); });
+    retry.addEventListener("click", () => { note.remove(); retry.remove(); send(channelId, root, body, nonce, li); });
     li.querySelector(".body").after(note, retry);
   }
 }
 
-$("composer").addEventListener("submit", (ev) => {
-  ev.preventDefault();
-  const body = $("compose").value;
-  if (!body.trim() || S.current == null) return;
-  $("compose").value = "";
-  const li = messageItem({ user_id: S.me.id, created_at: Date.now(), body }, "pending");
-  $("messages").append(li);
-  $("scroller").scrollTop = $("scroller").scrollHeight;
-  // The same nonce is reused on retry, so a send that reached the server
-  // before the connection dropped is not posted twice.
-  send(S.current, body, newNonce(), li);
-});
-
-$("compose").addEventListener("keydown", (ev) => {
-  // Enter sends; Shift+Enter is a new line; never while an IME is composing
-  // (Korean, Japanese, …), where Enter confirms the character instead.
-  if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229) {
+function compose(form, input, list, scroller, target) {
+  form.addEventListener("submit", (ev) => {
     ev.preventDefault();
-    $("composer").requestSubmit();
+    const body = input.value;
+    const t = target();
+    if (!body.trim() || !t) return;
+    input.value = "";
+    const li = messageItem({ user_id: S.me.id, created_at: Date.now(), body }, "pending");
+    list.append(li);
+    scroller.scrollTop = scroller.scrollHeight;
+    // The same nonce is reused on retry, so a send that reached the server
+    // before the connection dropped is not posted twice.
+    send(t.channel, t.root, body, newNonce(), li);
+  });
+  input.addEventListener("keydown", (ev) => {
+    if (isSendKey(ev)) { ev.preventDefault(); form.requestSubmit(); }
+  });
+}
+
+// Enter sends; Shift+Enter is a new line; never while an IME is composing
+// (Korean, Japanese, …), where Enter confirms the character instead.
+function isSendKey(ev) {
+  return ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229;
+}
+
+compose($("composer"), $("compose"), $("messages"), $("scroller"),
+  () => (S.current == null ? null : { channel: S.current, root: null }));
+compose($("thread-composer"), $("thread-compose"), $("thread-messages"), $("thread-scroller"),
+  () => (S.thread ? { channel: S.thread.channel, root: S.thread.root.id } : null));
+
+// ---------- threads ----------
+
+async function openThread(id) {
+  let t;
+  try {
+    t = await api("GET", `/api/messages/${id}/thread`);
+  } catch (_) {
+    closeThread();
+    return;
   }
-});
+  const same = S.thread && S.thread.root.id === t.root.id;
+  S.thread = { root: t.root, replies: t.replies, channel: t.root.channel_id };
+  for (const r of t.replies) seen(t.root.channel_id, r);
+  $("app").classList.add("thread-open");
+  $("thread").hidden = false;
+  renderThread(!same);
+  const ch = S.channels.get(S.thread.channel);
+  $("thread-composer").hidden = !ch || !ch.member || t.root.deleted;
+  if (!same && !$("thread-composer").hidden) $("thread-compose").focus();
+}
+
+function closeThread() {
+  S.thread = null;
+  $("thread").hidden = true;
+  $("app").classList.remove("thread-open");
+}
+
+function renderThread(toBottom) {
+  const t = S.thread;
+  if (!t) return;
+  const sc = $("thread-scroller");
+  const nearBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 80;
+  if ($("thread-messages").querySelector("form.edit") || $("thread-root").querySelector("form.edit")) return;
+  $("thread-root").replaceChildren(messageItem(t.root, "root", true));
+  const pending = [...$("thread-messages").querySelectorAll("li.pending, li.failed")];
+  $("thread-messages").replaceChildren(...t.replies.map((m) => messageItem(m, "", true)), ...pending);
+  $("thread-composer").hidden = t.root.deleted || !S.channels.get(t.channel)?.member;
+  if (toBottom || nearBottom) sc.scrollTop = sc.scrollHeight;
+}
+
+$("thread-close").addEventListener("click", closeThread);
 
 start();

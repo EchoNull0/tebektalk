@@ -3,9 +3,10 @@
 A self-hosted team chat server: one binary, one SQLite file, no user or
 message limits, single sign-on included.
 
-> **Status: early development (stage 2 of 8).** Accounts, channels, direct
-> messages, a resumable event stream and a minimal web client. Not yet:
-> threads, reactions, editing, files, search, single sign-on, notifications.
+> **Status: early development (stage 3 of 8).** Accounts, channels, direct
+> messages, threads, reactions, editing and deleting, mentions, unread counts
+> kept on the server, a resumable event stream and a web client. Not yet:
+> files, search, single sign-on, notifications.
 
 Copyright (c) TEBEKNET LLC. Licensed under AGPL-3.0-only (see `LICENSE`);
 commercial licences are available — company@tebek.net.
@@ -31,3 +32,14 @@ proxy for anything but a local test.
   `{"type":"resync"}` means: fetch `/api/state` again.
 - `POST /api/messages` takes an optional client `nonce`; retrying with the
   same nonce returns the first message instead of posting twice.
+- Replies: `POST /api/messages` with `thread_root`; `GET /api/messages/ID/thread`.
+  Channel history lists top-level messages; each carries `reply_count`.
+- `POST /api/messages/ID/edit`, `/delete`, `/reactions` (`{"emoji", "add"}`).
+  Each change is a `message_updated` event carrying the whole message.
+  After an edit or deletion, earlier events about the message are rewritten,
+  so the old text is not replayed to a resuming client.
+- `@name` mentions a channel member; `@channel`, `@here`, `@all` mention
+  everyone in it.
+- `POST /api/channels/ID/read` (`{"message_id"}`) moves your read position
+  forward; `/api/state` gives `unread` and `mentions` per channel, and your
+  other devices get a `read_updated` event.
