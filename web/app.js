@@ -794,16 +794,22 @@ function compose(form, input, list, scroller, target) {
     direct.parentElement.hidden = chosen.length === 0;
     if (mustBeDirect()) { direct.checked = true; direct.disabled = true; } else { direct.disabled = false; }
   };
-  picker.addEventListener("change", () => {
+  const add = (list) => {
     const max = S.limits.max_p2p || Infinity;
-    const tooBig = [...picker.files].filter((f) => f.size > max);
+    const tooBig = list.filter((f) => f.size > max);
     if (tooBig.length) alert(`Too large (limit ${fmtSize(max)}): ${tooBig.map((f) => f.name).join(", ")}`);
-    const ok = [...picker.files].filter((f) => f.size <= max && f.size > 0);
+    const ok = list.filter((f) => f.size <= max && f.size > 0);
     chosen = chosen.concat(ok).slice(0, S.limits.max_files || 10);
-    picker.value = "";
     showChosen();
     input.focus();
+  };
+  picker.addEventListener("change", () => {
+    const list = [...picker.files];
+    picker.value = "";
+    add(list);
   });
+  // A voice message is attached like a chosen file: send it with Send.
+  picker.parentElement.after(...Voice.controls((clip) => add([clip])));
   form.addEventListener("submit", (ev) => {
     ev.preventDefault();
     const body = input.value;

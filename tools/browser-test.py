@@ -447,6 +447,32 @@ try:
         check("an attached voice clip loads in place for the other person", True)
         expect(a.locator("#composer .chip")).to_have_count(0, timeout=T)
 
+        # a voice message recorded with the 🎤 button (fake microphone):
+        # discarding attaches nothing; stopping attaches one clip to send
+        mic = a.locator("#composer button.mic")
+        mic.click()
+        expect(mic).to_have_attribute("aria-pressed", "true", timeout=T)
+        a.wait_for_timeout(700)
+        a.click("#composer button.mic-cancel")
+        expect(mic).to_have_attribute("aria-pressed", "false", timeout=T)
+        a.wait_for_timeout(300)
+        check("a discarded recording attaches nothing", a.locator("#composer .chip").count() == 0)
+        mic.click()
+        expect(mic).to_have_attribute("aria-pressed", "true", timeout=T)
+        expect(mic).to_contain_text("0:01", timeout=T)
+        mic.click()
+        expect(a.locator("#composer .chip")).to_have_count(1, timeout=T)
+        expect(a.locator("#composer .chip")).to_contain_text("Voice ", timeout=T)
+        a.fill("#compose", "녹음 보냅니다")
+        a.press("#compose", "Enter")
+        rmsg = b.locator("#messages li", has=b.locator(".body", has_text="녹음 보냅니다"))
+        expect(rmsg.locator(".files audio")).to_have_count(1, timeout=T)
+        expect(rmsg.locator(".files a.file")).to_contain_text(".webm", timeout=T)
+        poll(b, """(() => { const x = [...document.querySelectorAll('#messages .files audio')].pop();
+                  return x && x.readyState >= 1 && x.duration > 0.5 && !x.error; })()""")
+        check("a voice message recorded in the page plays for the other person", True)
+        expect(a.locator("#composer .chip")).to_have_count(0, timeout=T)
+
         # the built-in STUN server answers a real Binding request
         import socket, struct
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

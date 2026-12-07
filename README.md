@@ -124,8 +124,14 @@ e-mail, else by user name. Or give one a password:
   URL-encoded name in `X-File-Name`; then post a message with `file_ids`.
   Unattached uploads are removed after a day; deleting a message removes its
   files from disk. `GET /api/files/ID/NAME` serves them to those who may read
-  the message; only PNG, JPEG, GIF and WebP are shown inline, everything
-  else is a download. Files live under `DATA/files`.
+  the message, with byte ranges for seeking and resuming. Only PNG, JPEG,
+  GIF and WebP images, MP4 and WebM video, and MP3, M4A, Ogg, WebM and WAV
+  audio are shown or played inline; everything else is a download. Files
+  live under `DATA/files`.
+- Voice messages: the 🎤 button next to 📎 records from the microphone in
+  the browser (Opus in WebM, or MP4 in Safari; up to five minutes) and
+  attaches the clip like a chosen file, so it is sent with Send, with or
+  without text. ✕ discards it. Nothing leaves the browser while recording.
 - Direct files: `POST /api/files/offer` (`channel_id`, `name`, `size`,
   `type`) records the file without its bytes; post it with `file_ids` as
   usual. A receiver and the sender exchange WebRTC session descriptions with
