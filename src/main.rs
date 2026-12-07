@@ -5,6 +5,8 @@ use tebektalk::store::{Role, Store};
 
 const USAGE: &str = "usage:
   tebektalk serve [--data DIR] [--listen ADDR] [--max-upload-mb N]
+                  [--tls-cert FILE --tls-key FILE [--redirect-http ADDR] | --behind-tls-proxy]
+                      (without either, only a loopback --listen address is allowed)
                   [--stun UDP-ADDR] [--ice-servers JSON]
                   [--inquiry-email TO --inquiry-from FROM [--inquiry-scenario FILE]
                    [--widget-origins ORIGINS]]   (SMTP server in TEBEKTALK_SMTP)
@@ -199,6 +201,46 @@ fn rtc_config(args: &[String]) -> (serde_json::Value, Option<String>) {
     )
 }
 
+/// Encryption on the way: built-in TLS (`--tls-cert`/`--tls-key`), or a TLS
+/// proxy in front (`--behind-tls-proxy`). Without either, the server listens
+/// only on loopback, so a forgotten setting never serves plain HTTP to the
+/// network.
+fn tls_options(args: &[String], listen: &str) -> Option<(PathBuf, PathBuf)> {
+    let cert = opt(args, "--tls-cert");
+    let key = opt(args, "--tls-key");
+    let proxy = args.iter().any(|a| a == "--behind-tls-proxy");
+    let files = match (cert, key) {
+        (Some(c), Some(k)) => Some((PathBuf::from(c), PathBuf::from(k))),
+        (None, None) => None,
+        _ => die("--tls-cert and --tls-key go together"),
+    };
+    if files.is_some() && proxy {
+        die("--tls-cert and --behind-tls-proxy: choose one");
+    }
+    if files.is_none() && opt(args, "--redirect-http").is_some() {
+        die("--redirect-http needs --tls-cert and --tls-key");
+    }
+    if files.is_none() && !proxy && !is_loopback(listen) {
+        die(&format!(
+            "--listen {listen} is reachable from the network: give --tls-cert and --tls-key, \
+             or --behind-tls-proxy if a TLS proxy in front handles encryption"
+        ));
+    }
+    if files.is_some() || proxy {
+        tebektalk::api::SECURE_COOKIES.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    files
+}
+
+fn is_loopback(listen: &str) -> bool {
+    match listen.parse::<std::net::SocketAddr>() {
+        Ok(a) => a.ip().is_loopback(),
+        Err(_) => listen
+            .rsplit_once(':')
+            .is_some_and(|(host, _)| host.eq_ignore_ascii_case("localhost")),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -207,6 +249,7 @@ fn main() {
             let (rtc, stun) = rtc_config(&args);
             store.set_rtc(rtc);
             let listen = opt(&args, "--listen").unwrap_or_else(|| "127.0.0.1:8080".into());
+            let tls_files = tls_options(&args, &listen);
             let app = tebektalk::server::App::new(store.clone());
             let mailer = setup_inquiries(&args, &app);
             setup_oidc(&args, &app);
@@ -216,7 +259,20 @@ fn main() {
                 let listener = tokio::net::TcpListener::bind(&listen)
                     .await
                     .unwrap_or_else(|e| die(&format!("{listen}: {e}")));
-                eprintln!("tebektalk listening on http://{listen}");
+                let tls = tls_files.map(|(cert, key)| {
+                    tebektalk::tls::acceptor(cert, key)
+                        .unwrap_or_else(|e| die(&format!("TLS: {e}")))
+                });
+                let scheme = if tls.is_some() { "https" } else { "http" };
+                eprintln!("tebektalk listening on {scheme}://{listen}");
+                if let Some(addr) = opt(&args, "--redirect-http") {
+                    let l = tokio::net::TcpListener::bind(&addr)
+                        .await
+                        .unwrap_or_else(|e| die(&format!("--redirect-http {addr}: {e}")));
+                    let port = listener.local_addr().map(|a| a.port()).unwrap_or(443);
+                    eprintln!("redirecting http://{addr} to https");
+                    tokio::spawn(tebektalk::server::redirect_to_https(l, port));
+                }
                 if let Some(addr) = stun {
                     let sock = tokio::net::UdpSocket::bind(&addr)
                         .await
@@ -240,7 +296,10 @@ fn main() {
                         p,
                     ));
                 }
-                tebektalk::server::serve(listener, app).await;
+                match tls {
+                    Some(t) => tebektalk::server::serve_tls(listener, app, t).await,
+                    None => tebektalk::server::serve(listener, app).await,
+                }
             });
         }
         Some("user") if args.get(1).map(String::as_str) == Some("add") => {

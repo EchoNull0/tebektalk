@@ -94,6 +94,69 @@ impl App {
 }
 
 pub async fn serve(listener: TcpListener, app: Arc<App>) {
+    serve_with(listener, app, None).await
+}
+
+/// Serves HTTPS (and WSS) with the given acceptor; responses carry HSTS.
+pub async fn serve_tls(listener: TcpListener, app: Arc<App>, tls: tokio_rustls::TlsAcceptor) {
+    serve_with(listener, app, Some(tls)).await
+}
+
+/// Plain-http listener that sends every request to the same host and path
+/// over https (port `https_port`).
+pub async fn redirect_to_https(listener: TcpListener, https_port: u16) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        tokio::spawn(async move {
+            let svc = service_fn(move |req: hyper::Request<Incoming>| async move {
+                let host = header(&req, "host").unwrap_or_default();
+                // The host without its port (IPv6 literals keep their brackets).
+                let name = match host.rsplit_once(':') {
+                    Some((h, p)) if !p.contains(']') && p.bytes().all(|b| b.is_ascii_digit()) => h,
+                    _ => host.as_str(),
+                };
+                let valid = !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-[]:".contains(&b));
+                let path = req
+                    .uri()
+                    .path_and_query()
+                    .map(|p| p.as_str())
+                    .unwrap_or("/");
+                let r = if valid {
+                    let port = if https_port == 443 {
+                        String::new()
+                    } else {
+                        format!(":{https_port}")
+                    };
+                    hyper::Response::builder()
+                        .status(308)
+                        .header("location", format!("https://{name}{port}{path}"))
+                        .body(full(Bytes::new()))
+                } else {
+                    hyper::Response::builder()
+                        .status(400)
+                        .body(full("Host header required"))
+                };
+                Ok::<_, std::convert::Infallible>(
+                    r.unwrap_or_else(|_| hyper::Response::new(full(""))),
+                )
+            });
+            let mut http = hyper::server::conn::http1::Builder::new();
+            http.timer(TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(10));
+            let _ = http.serve_connection(TokioIo::new(stream), svc).await;
+        });
+    }
+}
+
+/// Time a client gets to finish the TLS handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn serve_with(listener: TcpListener, app: Arc<App>, tls: Option<tokio_rustls::TlsAcceptor>) {
     tokio::spawn(search_upkeep(app.store().clone()));
     let mut shutdown = Box::pin(tokio::signal::ctrl_c());
     loop {
@@ -102,19 +165,50 @@ pub async fn serve(listener: TcpListener, app: Arc<App>) {
             _ = &mut shutdown => return,
         };
         let app = app.clone();
+        let tls = tls.clone();
         tokio::spawn(async move {
             let peer = peer.ip();
-            let svc = service_fn(move |req| respond(app.clone(), req, peer));
-            let mut http = hyper::server::conn::http1::Builder::new();
-            http.timer(TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(10))
-                .max_buf_size(64 * 1024);
-            let _ = http
-                .serve_connection(TokioIo::new(stream), svc)
-                .with_upgrades()
-                .await;
+            match tls {
+                None => serve_connection(stream, app, peer, false).await,
+                Some(acceptor) => {
+                    let Ok(Ok(s)) =
+                        tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
+                    else {
+                        return;
+                    };
+                    serve_connection(s, app, peer, true).await
+                }
+            }
         });
     }
+}
+
+async fn serve_connection<S>(stream: S, app: Arc<App>, peer: std::net::IpAddr, tls: bool)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let svc = service_fn(move |req| {
+        let app = app.clone();
+        async move {
+            let mut r = respond(app, req, peer).await?;
+            if tls {
+                // Browsers then refuse plain http for this host for a year.
+                r.headers_mut().insert(
+                    "strict-transport-security",
+                    hyper::header::HeaderValue::from_static("max-age=31536000"),
+                );
+            }
+            Ok::<_, std::convert::Infallible>(r)
+        }
+    });
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(10))
+        .max_buf_size(64 * 1024);
+    let _ = http
+        .serve_connection(TokioIo::new(stream), svc)
+        .with_upgrades()
+        .await;
 }
 
 /// Pages merged per search index step: small enough that a post waits at
@@ -241,8 +335,9 @@ fn login_error(msg: &str) -> HyperResponse {
     redirect(
         &format!("/?login_error={}", crate::oidc::pct(msg)),
         &[format!(
-            "{}=; Path=/api/oidc; HttpOnly; SameSite=Lax; Max-Age=0",
-            crate::oidc::STATE_COOKIE
+            "{}=; Path=/api/oidc; {}; Max-Age=0",
+            crate::oidc::STATE_COOKIE,
+            crate::api::cookie_attrs()
         )],
     )
 }
@@ -256,8 +351,9 @@ async fn oidc_login(app: Arc<App>) -> HyperResponse {
         Ok((url, state)) => redirect(
             &url,
             &[format!(
-                "{}={state}; Path=/api/oidc; HttpOnly; SameSite=Lax; Max-Age=600",
-                crate::oidc::STATE_COOKIE
+                "{}={state}; Path=/api/oidc; {}; Max-Age=600",
+                crate::oidc::STATE_COOKIE,
+                crate::api::cookie_attrs()
             )],
         ),
         Err(e) => login_error(&format!("the sign-in service cannot be reached ({e})")),
@@ -294,13 +390,15 @@ async fn oidc_callback(app: Arc<App>, r: Request) -> HyperResponse {
         "/",
         &[
             format!(
-                "{}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+                "{}={token}; Path=/; {}; Max-Age={}",
                 crate::api::SESSION_COOKIE,
+                crate::api::cookie_attrs(),
                 crate::store::SESSION_SECS
             ),
             format!(
-                "{}=; Path=/api/oidc; HttpOnly; SameSite=Lax; Max-Age=0",
-                crate::oidc::STATE_COOKIE
+                "{}=; Path=/api/oidc; {}; Max-Age=0",
+                crate::oidc::STATE_COOKIE,
+                crate::api::cookie_attrs()
             ),
         ],
     )

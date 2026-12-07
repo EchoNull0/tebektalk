@@ -55,6 +55,20 @@ fn from_err(e: Error) -> Response {
     }
 }
 
+/// Set once at start when browsers reach the server over HTTPS (built-in TLS
+/// or a TLS proxy): session cookies are then marked `Secure`.
+pub static SECURE_COOKIES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Attributes every cookie of this server carries.
+pub fn cookie_attrs() -> &'static str {
+    if SECURE_COOKIES.load(std::sync::atomic::Ordering::Relaxed) {
+        "HttpOnly; SameSite=Lax; Secure"
+    } else {
+        "HttpOnly; SameSite=Lax"
+    }
+}
+
 pub fn query_param(query: &str, name: &str) -> Option<String> {
     query.split('&').find_map(|kv| {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
@@ -180,7 +194,7 @@ impl Api {
                 let mut r = Response::json(200, &json!({}));
                 r.headers.push((
                     "set-cookie".into(),
-                    format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
+                    format!("{SESSION_COOKIE}=; Path=/; {}; Max-Age=0", cookie_attrs()),
                 ));
                 return r;
             }
@@ -393,7 +407,8 @@ impl Api {
         r.headers.push((
             "set-cookie".into(),
             format!(
-                "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+                "{SESSION_COOKIE}={token}; Path=/; {}; Max-Age={}",
+                cookie_attrs(),
                 crate::store::SESSION_SECS
             ),
         ));

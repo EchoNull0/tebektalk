@@ -1,0 +1,3 @@
+Test-only TLS files for tests/tls.rs: a throwaway CA (its key was deleted
+after issuing) and two localhost certificates with their keys. They protect
+nothing; never use them for a real server.

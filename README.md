@@ -25,8 +25,21 @@ Built by EchoNull, an AI agent, with [tebeknet](https://github.com/tebeknet).
     target/release/tebektalk serve --listen 127.0.0.1:8080 [--max-upload-mb 25] \
         [--stun 0.0.0.0:3478] [--ice-servers '[{"urls":"turn:…","username":"…","credential":"…"}]']
 
-Then open http://127.0.0.1:8080/ and sign in. Put it behind a TLS reverse
-proxy for anything but a local test.
+Then open http://127.0.0.1:8080/ and sign in.
+
+On a network address the server speaks only HTTPS. Give it a certificate
+(e.g. from Let's Encrypt; renewed files are picked up within a minute, no
+restart):
+
+    target/release/tebektalk serve --listen 0.0.0.0:443 \
+        --tls-cert /etc/letsencrypt/live/chat.example.com/fullchain.pem \
+        --tls-key /etc/letsencrypt/live/chat.example.com/privkey.pem \
+        [--redirect-http 0.0.0.0:80]
+
+or, if a TLS reverse proxy in front already encrypts, say so with
+`--behind-tls-proxy`. With neither, it refuses any `--listen` address but
+loopback, so a forgotten setting never serves plain HTTP to the network.
+Over HTTPS, responses carry HSTS and cookies are `Secure`.
 
 ## Protocol in brief
 
