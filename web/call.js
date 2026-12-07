@@ -39,6 +39,7 @@
     for (const t of C.local.getTracks()) pc.addTrack(t, C.local);
     // Before the offer, so the avatar channel is part of it.
     Avatar.attach(id, pc);
+    Captions.attach(id, pc);
     pc.ontrack = (ev) => { peerVideo(id).srcObject = ev.streams[0]; };
     pc.onicecandidate = (ev) => { if (ev.candidate) signal(id, { candidate: ev.candidate.toJSON() }); };
     pc.onconnectionstatechange = () => {
@@ -57,6 +58,7 @@
     const p = C.peers.get(id);
     if (!p) return;
     Avatar.detach(id);
+    Captions.detach(id);
     p.pc.close();
     C.peers.delete(id);
     const tile = document.querySelector(`#call-tiles [data-user="${id}"]`);
@@ -125,6 +127,7 @@
   function teardown() {
     for (const id of [...C.peers.keys()]) dropPeer(id);
     Avatar.reset();
+    Captions.reset();
     if (C.local) for (const t of C.local.getTracks()) t.stop();
     C.local = null;
     C.call = null;
@@ -228,6 +231,11 @@
 
   Avatar.init({
     peers: () => C.peers,
+    local: () => C.local,
+    tile: (id) => peerVideo(id).parentElement,
+  });
+
+  Captions.init({
     local: () => C.local,
     tile: (id) => peerVideo(id).parentElement,
   });

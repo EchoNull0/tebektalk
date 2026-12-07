@@ -191,6 +191,14 @@ e-mail, else by user name. Or give one a password:
   (`'wasm-unsafe-eval'` in the CSP, still no JavaScript `eval`).
   Pick a look (round, cat, bear, robot) and a colour during the call; the
   browser remembers it.
+- Live captions in calls: each browser turns only its own speaker's voice
+  into text and sends the text to the others over a data channel; the
+  server never hears or sees it. Recognition must run on the device (the
+  Web Speech API with `processLocally`, Chrome and Edge 139 and later, once
+  the language's speech model is downloaded); browsers that would send the
+  voice to a speech service are not used, so there captions cannot be
+  turned on. Anyone can read others' captions. Nothing goes out while
+  muted.
 - Secret chats (one-to-one, end-to-end encrypted, like Telegram's secret
   chats): between two devices, with the Signal protocol's design (X3DH,
   then a Double Ratchet) on WebCrypto P-256 (`web/e2ee.js`). The server

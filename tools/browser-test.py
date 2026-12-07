@@ -542,6 +542,30 @@ try:
         poll(b, f"!Avatar.state().remote[{ana_id}].on")
         check("leaving avatar mode brings the camera back",
               b.locator(f"{tile} video").is_visible() and b.locator(f"{tile} canvas.avatar").is_hidden())
+        # Captions: what ana's device recognises shows under her tile for ben.
+        # (Headless Chromium has no on-device recogniser, so it is fed.)
+        poll(a, "Captions.state().open === 1")
+        a.evaluate("Captions.feed('안녕하세요 벤', false)")
+        poll(b, f"(t => t && t.textContent === '안녕하세요 벤')(document.querySelector('{tile} .caption'))")
+        a.evaluate("Captions.feed('안녕하세요 벤 반가워요', true)")
+        poll(b, f"document.querySelector('{tile} .caption').textContent === '안녕하세요 벤 반가워요'")
+        check("captions reach the other side, and show to oneself",
+              b.locator(f"{tile} .caption").is_visible()
+              and a.locator("#call-self-caption").inner_text() == "안녕하세요 벤 반가워요")
+        a.click("#call-mute")
+        a.evaluate("Captions.feed('들리면 안 됨', true)")
+        b.wait_for_timeout(500)
+        a.click("#call-mute")
+        check("no captions go out while muted",
+              b.locator(f"{tile} .caption").inner_text() == "안녕하세요 벤 반가워요")
+        # Without on-device recognition the button explains and does not
+        # start listening (no voice goes to a speech service).
+        # (A newer one may offer to download a speech model: say no.)
+        a.once("dialog", lambda d: d.dismiss())
+        a.click("#call-captions")
+        a.wait_for_timeout(1500)
+        check("captions are not started without on-device recognition",
+              a.evaluate("Captions.state().on") is False)
         a.click("#call-hangup")
         expect(b.locator("#call")).to_be_hidden(timeout=T)
         check("hanging up ends the call for both", a.locator("#call").is_hidden())

@@ -15,8 +15,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
-      - name: end-to-end encryption (web/e2ee.js under Node's WebCrypto), avatar face reading
-        run: node --test tests/e2ee.test.mjs tests/avatar.test.mjs
+      - name: end-to-end encryption (web/e2ee.js under Node's WebCrypto), avatar face reading, captions
+        run: node --test tests/e2ee.test.mjs tests/avatar.test.mjs tests/captions.test.mjs
   browser:
     runs-on: ubuntu-latest
     steps:

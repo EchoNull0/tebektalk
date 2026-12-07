@@ -11,6 +11,7 @@
 <script src="/secret.js" defer></script>
 <script src="/admin.js" defer></script>
 <script src="/avatar.js" defer></script>
+<script src="/captions.js" defer></script>
 <script src="/call.js" defer></script>
 </head>
 <body>
@@ -102,12 +103,15 @@
     <div id="call-tiles" class="call-tiles"></div>
     <video id="call-self" class="self" autoplay playsinline muted></video>
     <canvas id="call-self-avatar" class="self" hidden></canvas>
+    <p id="call-self-caption" class="caption self-caption" aria-live="polite" hidden></p>
     <footer>
       <button id="call-mute" type="button">Mute</button>
       <button id="call-camera" type="button">Camera off</button>
       <button id="call-avatar" type="button">Avatar</button>
       <select id="call-avatar-look" aria-label="Avatar look" hidden></select>
       <select id="call-avatar-colour" aria-label="Avatar colour" hidden></select>
+      <button id="call-captions" type="button" aria-pressed="false">Captions</button>
+      <select id="call-captions-lang" aria-label="Captions language"></select>
       <button id="call-hangup" type="button" class="danger">Hang up</button>
     </footer>
   </section>

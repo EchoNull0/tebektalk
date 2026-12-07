@@ -91,6 +91,8 @@ mark { background: #ffe9a8; color: inherit; border-radius: 2px; }
 .call canvas.self { height: 120px; }
 .call-tile figcaption { position: absolute; left: .5em; bottom: .4em; font-size: .85em; text-shadow: 0 0 3px #000; }
 .call .self { position: absolute; right: 1em; bottom: 4em; width: 160px; border-radius: 6px; background: #000; }
+.call .caption { position: absolute; left: 50%; transform: translateX(-50%); bottom: 2.2em; max-width: 90%; margin: 0; padding: .2em .6em; background: rgba(0,0,0,.7); border-radius: 4px; font-size: 1.05em; text-align: center; }
+.call .self-caption { bottom: 4.5em; font-size: .9em; opacity: .85; }
 .call footer { display: flex; justify-content: center; gap: .8em; padding: .7em; }
 .call .danger { background: #d93f3f; color: #fff; border-color: #d93f3f; }
 .call-incoming { position: fixed; top: 1em; right: 1em; z-index: 6; background: #fff; border: 1px solid #c9ced6; border-radius: 8px; padding: .8em 1em; display: flex; gap: .6em; align-items: center; box-shadow: 0 4px 16px rgba(0,0,0,.15); }
