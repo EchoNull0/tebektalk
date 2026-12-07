@@ -38,6 +38,9 @@ def wait_for(url):
             return
         except Exception:
             time.sleep(0.2)
+    log = os.path.join(work, "talk.log")
+    if url.startswith(TALK) and os.path.exists(log):
+        print(open(log).read(), flush=True)
     raise SystemExit(f"{url} did not come up")
 
 

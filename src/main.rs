@@ -142,12 +142,14 @@ fn setup_push(
     if args.iter().any(|a| a == "--no-push") {
         return None;
     }
-    let subject = opt(args, "--push-subject").or_else(|| opt(args, "--public-url"));
-    if let Some(s) = &subject
-        && !(s.starts_with("mailto:") || s.starts_with("https://"))
-    {
-        die("--push-subject: mailto:ADDRESS or https://URL");
-    }
+    // An explicit --push-subject must be valid. Falling back to --public-url
+    // only when it is https: a plain-http address (local trial, tests) is not a
+    // valid VAPID subject, and must not stop the server from starting.
+    let subject = match opt(args, "--push-subject") {
+        Some(s) if s.starts_with("mailto:") || s.starts_with("https://") => Some(s),
+        Some(_) => die("--push-subject: mailto:ADDRESS or https://URL"),
+        None => opt(args, "--public-url").filter(|u| u.starts_with("https://")),
+    };
     let preview = match opt(args, "--push-preview").as_deref() {
         None | Some("on") => true,
         Some("off") => false,
