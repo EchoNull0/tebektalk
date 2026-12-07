@@ -14,7 +14,7 @@ mod import;
 mod secret;
 pub use calls::MAX_IN_CALL;
 pub use import::{Import, ImportChannel, ImportMessage, ImportReport, ImportUser, channel_name};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 pub use secret::{MAX_CIPHERTEXT, MAX_DEVICES, MAX_PREKEYS};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -126,12 +126,43 @@ impl FeedEvent {
     }
 }
 
+/// Read-only connections kept beside the one that writes (file databases
+/// only). Reads that may take a while — search, history, state, the event
+/// feed, backups — use these, so they neither wait behind a write nor hold
+/// one up. WAL lets them read the last commit while a write is under way.
+pub const READERS: usize = 4;
+
 pub struct Store {
     conn: Mutex<Connection>,
+    readers: Vec<Mutex<Connection>>,
+    next_reader: std::sync::atomic::AtomicUsize,
     latest: watch::Sender<i64>,
     files: std::sync::OnceLock<crate::files::Files>,
     rtc: std::sync::OnceLock<Value>,
     turn: std::sync::OnceLock<crate::turn::Turn>,
+}
+
+/// See `Store::read`. Ends its read transaction when dropped.
+struct ReadConn<'a> {
+    guard: MutexGuard<'a, Connection>,
+    txn: bool,
+}
+
+impl std::ops::Deref for ReadConn<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.guard
+    }
+}
+
+impl Drop for ReadConn<'_> {
+    fn drop(&mut self) {
+        if self.txn {
+            // Nothing was written; ending the transaction lets the WAL be
+            // checkpointed past this snapshot.
+            let _ = self.guard.execute_batch("ROLLBACK");
+        }
+    }
 }
 
 /// What is known about a file a reader asked for.
@@ -173,9 +204,23 @@ pub fn valid_channel_name(n: &str) -> bool {
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         let conn = Connection::open(path)?;
-        Self::init(conn)
+        let mut store = Self::init(conn)?;
+        // Opened after `init`, so they see the migrated schema.
+        for _ in 0..READERS {
+            let r = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_URI,
+            )?;
+            r.busy_timeout(std::time::Duration::from_secs(5))?;
+            store.readers.push(Mutex::new(r));
+        }
+        Ok(store)
     }
 
+    /// An in-memory database has no readers: another connection would be
+    /// another database. Reads then share the writing connection.
     pub fn open_in_memory() -> Result<Store> {
         Self::init(Connection::open_in_memory()?)
     }
@@ -193,6 +238,8 @@ impl Store {
         let (latest, _) = watch::channel(max.max(floor));
         Ok(Store {
             conn: Mutex::new(conn),
+            readers: Vec::new(),
+            next_reader: std::sync::atomic::AtomicUsize::new(0),
             latest,
             files: std::sync::OnceLock::new(),
             rtc: std::sync::OnceLock::new(),
@@ -242,6 +289,40 @@ impl Store {
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A connection for reading only, inside one read transaction: every
+    /// query through it sees the same snapshot (the last commit when it
+    /// was taken). Without readers, the writing connection.
+    fn read(&self) -> Result<ReadConn<'_>> {
+        self.reader(true)
+    }
+
+    /// A reading connection without a transaction (VACUUM INTO refuses
+    /// to run inside one).
+    fn reader(&self, txn: bool) -> Result<ReadConn<'_>> {
+        if self.readers.is_empty() {
+            return Ok(ReadConn {
+                guard: self.lock(),
+                txn: false,
+            });
+        }
+        let n = self.readers.len();
+        let start = self
+            .next_reader
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // A free one if there is one, else wait for the next in turn.
+        let guard = (0..n)
+            .find_map(|i| self.readers[(start + i) % n].try_lock().ok())
+            .unwrap_or_else(|| {
+                self.readers[start % n]
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+            });
+        if txn {
+            guard.execute_batch("BEGIN")?;
+        }
+        Ok(ReadConn { guard, txn })
     }
 
     /// Fires with the newest seq after each commit that wrote events.
@@ -342,7 +423,7 @@ impl Store {
     }
 
     pub fn user_for_login(&self, name: &str) -> Result<Option<(User, String)>> {
-        let c = self.lock();
+        let c = self.read()?;
         Ok(c.query_row(
             "SELECT id, name, display_name, role, password_hash FROM users
              WHERE workspace_id = ?1 AND name = ?2 AND disabled = 0",
@@ -359,7 +440,7 @@ impl Store {
     }
 
     pub fn user(&self, id: i64) -> Result<User> {
-        let c = self.lock();
+        let c = self.read()?;
         get_user(&c, id)
     }
 
@@ -381,7 +462,7 @@ impl Store {
     }
 
     pub fn user_by_name(&self, name: &str) -> Result<Option<User>> {
-        let c = self.lock();
+        let c = self.read()?;
         Ok(c.query_row(
             "SELECT id, name, display_name, role FROM users
              WHERE workspace_id = ?1 AND name = ?2 AND disabled = 0",
@@ -742,7 +823,7 @@ impl Store {
     }
 
     pub fn session_user(&self, token: &str) -> Result<Option<User>> {
-        let c = self.lock();
+        let c = self.read()?;
         Ok(c.query_row(
             "SELECT u.id, u.name, u.display_name, u.role FROM sessions s
              JOIN users u ON u.id = s.user_id
@@ -1418,7 +1499,7 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<Value>> {
         let q = SearchQuery::parse(query)?;
-        let c = self.lock();
+        let c = self.read()?;
         if let Some(ch) = channel_id
             && !may_read(&c, actor, ch)?
         {
@@ -1456,7 +1537,7 @@ impl Store {
     /// A thread: its root and replies, oldest first. Given a reply, the
     /// thread it belongs to.
     pub fn thread(&self, actor: &User, message_id: i64) -> Result<Value> {
-        let c = self.lock();
+        let c = self.read()?;
         let m = readable_message(&c, actor, message_id)?;
         let root = m.thread_root.unwrap_or(message_id);
         let mut st =
@@ -1480,7 +1561,7 @@ impl Store {
         before: Option<i64>,
         limit: usize,
     ) -> Result<Vec<Value>> {
-        let c = self.lock();
+        let c = self.read()?;
         if !may_read(&c, actor, channel_id)? {
             return Err(Error::NotFound);
         }
@@ -1504,9 +1585,9 @@ impl Store {
     // ---- sync ----
 
     /// Everything a client needs to start, and the seq to resume events from.
-    /// Read under one lock, so the snapshot and the seq agree.
+    /// Read in one transaction, so the snapshot and the seq agree.
     pub fn state(&self, actor: &User) -> Result<Value> {
-        let c = self.lock();
+        let c = self.read()?;
         let seq = current_seq(&c)?;
         let floor = get_floor(&c)?;
         let seq = seq.max(floor);
@@ -1564,7 +1645,7 @@ impl Store {
         since: i64,
         limit: usize,
     ) -> std::result::Result<Vec<Value>, Resync> {
-        let c = self.lock();
+        let c = self.read().map_err(|_| Resync)?;
         let floor = get_floor(&c).map_err(|_| Resync)?;
         let max = current_seq(&c).map_err(|_| Resync)?.max(floor);
         // Before the floor: those events are gone. Past the end: the client
@@ -1610,7 +1691,7 @@ impl Store {
     ) -> std::result::Result<(Vec<Value>, i64), Resync> {
         // The head is read first: anything committed later has a higher seq
         // and is either in this read or comes after `upto`.
-        let head = current_seq(&self.lock()).map_err(|_| Resync)?;
+        let head = current_seq(&*self.read().map_err(|_| Resync)?).map_err(|_| Resync)?;
         let events = self.events_since(user, since, limit)?;
         let last = events
             .last()
@@ -1628,7 +1709,7 @@ impl Store {
     /// who may see it decided now (the same rule as `events_since`, which a
     /// stream uses to catch up).
     pub fn feed_after(&self, since: i64, limit: usize) -> Result<Vec<FeedEvent>> {
-        let c = self.lock();
+        let c = self.read()?;
         let mut st = c.prepare_cached(
             "SELECT seq, kind, channel_id, target_user, all_users, data FROM events
              WHERE seq > ?1 ORDER BY seq LIMIT ?2",
@@ -1716,7 +1797,7 @@ impl Store {
         let d = dest
             .to_str()
             .ok_or_else(|| Error::Invalid("backup path: not UTF-8".to_string()))?;
-        self.lock().execute("VACUUM INTO ?1", [d])?;
+        self.reader(false)?.execute("VACUUM INTO ?1", [d])?;
         Ok(())
     }
 
