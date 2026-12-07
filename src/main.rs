@@ -6,6 +6,9 @@ use tebektalk::store::{Role, Store};
 const USAGE: &str = "usage:
   tebektalk serve [--data DIR] [--listen ADDR] [--max-upload-mb N]
                   [--stun UDP-ADDR] [--ice-servers JSON]
+                  [--inquiries STAFF-CHANNEL [--inquiry-scenario FILE] [--widget-origins ORIGINS]]
+  tebektalk bot add NAME [--display-name TEXT] [--data DIR]
+      (prints a token for the bot to use as Authorization: Bearer)
   tebektalk user add NAME [--role admin|member|guest] [--display-name TEXT] [--data DIR]
       (reads the password from standard input)";
 
@@ -44,6 +47,44 @@ fn open_store(args: &[String]) -> Arc<Store> {
     Arc::new(store)
 }
 
+/// Website inquiries: `--inquiries STAFF-CHANNEL` turns them on (everyone in
+/// that channel joins each inquiry), `--inquiry-scenario FILE` replaces the
+/// built-in bot scenario, `--widget-origins "https://a.example …"` lists the
+/// sites that may embed the widget.
+fn setup_inquiries(
+    args: &[String],
+    store: &Arc<Store>,
+    app: &tebektalk::server::App,
+) -> Option<(tebektalk::store::User, Arc<tebektalk::bot::Scenario>)> {
+    let staff = opt(args, "--inquiries")?;
+    let scenario = match opt(args, "--inquiry-scenario") {
+        Some(f) => {
+            let text = std::fs::read_to_string(&f).unwrap_or_else(|e| die(&format!("{f}: {e}")));
+            tebektalk::bot::Scenario::parse(&text).unwrap_or_else(|e| die(&format!("{f}: {e}")))
+        }
+        None => tebektalk::bot::Scenario::default_korean(),
+    };
+    let origins: Vec<String> = opt(args, "--widget-origins")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|o| {
+            if !(o.starts_with("https://") || o.starts_with("http://")) || o.contains(['\'', ';']) {
+                die("--widget-origins: origins like https://www.example.com, separated by spaces");
+            }
+            o.trim_end_matches('/').to_string()
+        })
+        .collect();
+    let bot = tebektalk::bot::bot_user(store).unwrap_or_else(|e| die(&format!("inquiry bot: {e}")));
+    let scenario = Arc::new(scenario);
+    let _ = app.api.inquiry.set(tebektalk::api::Inquiry {
+        staff_channel: staff,
+        bot_id: Some(bot.id),
+        scenario: scenario.clone(),
+        widget_origins: origins,
+    });
+    Some((bot, scenario))
+}
+
 /// Peer-to-peer file settings: `--ice-servers JSON` (RTCIceServer list, e.g.
 /// a TURN server) and `--stun ADDR` (run the built-in STUN server on a UDP
 /// address; browsers use it at this server's host name).
@@ -75,6 +116,8 @@ fn main() {
             let (rtc, stun) = rtc_config(&args);
             store.set_rtc(rtc);
             let listen = opt(&args, "--listen").unwrap_or_else(|| "127.0.0.1:8080".into());
+            let app = tebektalk::server::App::new(store.clone());
+            let bot = setup_inquiries(&args, &store, &app);
             let rt = tokio::runtime::Runtime::new().unwrap_or_else(|e| die(&e.to_string()));
             rt.block_on(async {
                 let listener = tokio::net::TcpListener::bind(&listen)
@@ -88,7 +131,10 @@ fn main() {
                     eprintln!("STUN on udp {addr}");
                     tokio::spawn(tebektalk::stun::serve(sock));
                 }
-                tebektalk::server::serve(listener, tebektalk::server::App::new(store)).await;
+                if let Some((bot, scenario)) = bot {
+                    tokio::spawn(tebektalk::bot::run(store.clone(), bot, scenario));
+                }
+                tebektalk::server::serve(listener, app).await;
             });
         }
         Some("user") if args.get(1).map(String::as_str) == Some("add") => {
@@ -111,6 +157,20 @@ fn main() {
                 Ok(u) => println!("created user {} (id {})", u.name, u.id),
                 Err(e) => die(&format!("{e:?}")),
             }
+        }
+        Some("bot") if args.get(1).map(String::as_str) == Some("add") => {
+            let name = args.get(2).cloned().unwrap_or_else(|| die(USAGE));
+            let display = opt(&args, "--display-name").unwrap_or_default();
+            let store = open_store(&args);
+            let user = store
+                .create_user(&name, &display, "", Role::Member)
+                .unwrap_or_else(|e| die(&format!("{e:?}")));
+            // Ten years: a bot token is revoked by disabling the bot.
+            let token = store
+                .create_session_for(user.id, 10 * 365 * 86400)
+                .unwrap_or_else(|e| die(&format!("{e:?}")));
+            println!("created bot {} (id {})", user.name, user.id);
+            println!("token: {token}");
         }
         _ => die(USAGE),
     }

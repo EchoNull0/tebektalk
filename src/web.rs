@@ -12,6 +12,51 @@ const APP_CSS: &str = include_str!("../web/app.css");
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
 connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
+const WIDGET_HTML: &str = include_str!("../web/widget.html");
+const WIDGET_JS: &str = include_str!("../web/widget.js");
+const WIDGET_CSS: &str = include_str!("../web/widget.css");
+const EMBED_JS: &str = include_str!("../web/embed.js");
+
+/// The website inquiry widget: `/embed.js` for the host page, which opens
+/// `/widget` in a frame. Only when inquiries are enabled, and the frame only
+/// on the listed sites.
+pub fn widget_asset(path: &str, origins: Option<&[String]>) -> Option<Response> {
+    let origins = origins?;
+    let (body, ctype) = match path {
+        "/widget" => (WIDGET_HTML, "text/html; charset=utf-8"),
+        "/widget.js" => (WIDGET_JS, "text/javascript; charset=utf-8"),
+        "/widget.css" => (WIDGET_CSS, "text/css; charset=utf-8"),
+        "/embed.js" => (EMBED_JS, "text/javascript; charset=utf-8"),
+        _ => return None,
+    };
+    let ancestors = if origins.is_empty() {
+        "'none'".to_string()
+    } else {
+        origins.join(" ")
+    };
+    let csp = format!(
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+         connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; \
+         frame-ancestors {ancestors}"
+    );
+    let mut headers = vec![
+        ("content-type".into(), ctype.into()),
+        ("cache-control".into(), "no-cache".into()),
+        ("content-security-policy".into(), csp),
+        ("x-content-type-options".into(), "nosniff".into()),
+        ("referrer-policy".into(), "no-referrer".into()),
+    ];
+    if path == "/embed.js" {
+        // Loaded by other sites' pages.
+        headers.push(("cross-origin-resource-policy".into(), "cross-origin".into()));
+    }
+    Some(Response {
+        status: 200,
+        headers,
+        body: body.into(),
+    })
+}
+
 pub fn asset(path: &str) -> Option<Response> {
     let (body, ctype, cache) = match path {
         "/" | "/index.html" => (INDEX, "text/html; charset=utf-8", "no-cache"),

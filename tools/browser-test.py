@@ -14,6 +14,8 @@ from playwright.sync_api import expect, sync_playwright
 binary, work = sys.argv[1], sys.argv[2]
 PORT = 18384
 STUN_PORT = 18478
+SITE_PORT = 18500
+SITE = f"http://127.0.0.1:{SITE_PORT}"  # a company website on another origin
 BASE = f"http://127.0.0.1:{PORT}"
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -32,7 +34,8 @@ def run(args, stdin=None):
 
 def serve():
     p = subprocess.Popen([binary, "serve", "--data", work, "--listen", f"127.0.0.1:{PORT}",
-                          "--stun", f"127.0.0.1:{STUN_PORT}"],
+                          "--stun", f"127.0.0.1:{STUN_PORT}",
+                          "--inquiries", "sales", "--widget-origins", SITE],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(100):
         try:
@@ -344,6 +347,52 @@ try:
         theirs.locator("button.get").click()
         expect(theirs.locator(".file.direct .status")).to_contain_text("no longer has this file open", timeout=20000)
         check("once the sender's tab is gone, the receiver is told so", True)
+
+        # website inquiry: a visitor on another site, the bot, then staff
+        import http.server, threading
+        site_dir = os.path.join(work, "site")
+        os.makedirs(site_dir, exist_ok=True)
+        with open(os.path.join(site_dir, "index.html"), "w") as fh:
+            fh.write(f'<!doctype html><meta charset="utf-8"><h1>회사 홈페이지</h1>'
+                     f'<script src="{BASE}/embed.js" async data-label="문의하기"></script>')
+        handler = lambda *a, **k: http.server.SimpleHTTPRequestHandler(*a, directory=site_dir, **k)
+        site = http.server.ThreadingHTTPServer(("127.0.0.1", SITE_PORT), handler)
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        call("POST", "/api/channels", {"name": "sales", "private": True}, token)  # ana's staff channel
+        v = browser.new_context().new_page()
+        v.on("pageerror", lambda e: errors.append(str(e)))
+        v.goto(SITE + "/")
+        v.click("#tebektalk-widget-button")
+        w = v.frame_locator("#tebektalk-widget-frame")
+        expect(w.locator("#notice")).to_contain_text("자동 안내봇", timeout=T)
+        w.locator("#name").fill("테스트 회사")
+        w.locator("#start button[type=submit]").click()
+        expect(w.locator("#messages li", has_text="안내봇입니다")).to_be_visible(timeout=T)
+        check("a visitor on another site starts an inquiry and the bot greets", True)
+        w.locator("#compose").fill("가격이 궁금해요")
+        w.locator("#compose").press("Enter")
+        expect(w.locator("#messages li", has_text="AGPL")).to_be_visible(timeout=T)
+        check("the bot answers from its scenario", True)
+        w.locator("#compose").fill("0")
+        w.locator("#compose").press("Enter")
+        expect(w.locator("#messages li", has_text="담당자를 불렀습니다")).to_be_visible(timeout=T)
+        inquiry = a.locator("#channels a", has_text="문의-")
+        expect(inquiry).to_be_visible(timeout=T)
+        expect(inquiry.locator(".badge")).to_have_text("1", timeout=T)
+        check("staff see the new inquiry live, flagged when a person is asked for", True)
+        inquiry.click()
+        expect(a.locator("#messages .body", has_text="가격이 궁금해요")).to_be_visible(timeout=T)
+        a.fill("#compose", "안녕하세요, 담당자입니다. 몇 분이 쓰실 예정인가요?")
+        a.press("#compose", "Enter")
+        expect(w.locator("#messages li", has_text="담당자입니다")).to_be_visible(timeout=T)
+        check("staff answer reaches the visitor live", True)
+        # Closing and reopening the site keeps the conversation.
+        v.reload()
+        v.click("#tebektalk-widget-button")
+        w = v.frame_locator("#tebektalk-widget-frame")
+        expect(w.locator("#messages li", has_text="담당자입니다")).to_be_visible(timeout=T)
+        check("the conversation continues after the visitor comes back", w.locator("#intro").is_hidden())
+        site.shutdown()
 
         # sign out ends the session for the stream too
         b.click("#logout")

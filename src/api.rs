@@ -89,7 +89,21 @@ pub struct Api {
     pub store: Arc<Store>,
     pub limiter: crate::limit::Limiter,
     pub hub: Arc<crate::signal::Hub>,
+    /// Website inquiries, when enabled (`--inquiries`).
+    pub inquiry: std::sync::OnceLock<Inquiry>,
 }
+
+pub struct Inquiry {
+    /// Everyone in this channel joins each new inquiry.
+    pub staff_channel: String,
+    pub bot_id: Option<i64>,
+    pub scenario: Arc<crate::bot::Scenario>,
+    /// Sites allowed to embed the widget (CSP frame-ancestors).
+    pub widget_origins: Vec<String>,
+}
+
+/// New inquiries per address in the limiter window.
+pub const VISITOR_STARTS: u32 = 10;
 
 impl Api {
     pub fn authenticate(&self, req: &Request) -> Option<User> {
@@ -119,6 +133,18 @@ impl Api {
         let m = req.method.as_str();
         if let (["api", "login"], "POST") = (parts.as_slice(), m) {
             return self.login(req);
+        }
+        if let (["api", "widget", "config"], "GET") = (parts.as_slice(), m) {
+            return match self.inquiry.get() {
+                Some(i) => Response::json(
+                    200,
+                    &json!({"enabled": true, "title": i.scenario.title, "notice": i.scenario.notice}),
+                ),
+                None => Response::json(200, &json!({"enabled": false})),
+            };
+        }
+        if let (["api", "visitor", "start"], "POST") = (parts.as_slice(), m) {
+            return self.start_inquiry(req);
         }
         let Some(user) = self.authenticate(req) else {
             return Response::error(401, "sign in first");
@@ -322,6 +348,30 @@ impl Api {
             ),
         ));
         r
+    }
+
+    /// A website visitor opens an inquiry (no account needed). Limited per
+    /// address, since anyone can call it.
+    fn start_inquiry(&self, req: &Request) -> Response {
+        let Some(inq) = self.inquiry.get() else {
+            return Response::error(404, "inquiries are not enabled");
+        };
+        let key = [format!("visitor:{}", crate::limit::ip_key(req.client_ip))];
+        if let Some(wait) = self.limiter.blocked_after(&key, VISITOR_STARTS) {
+            let mut r = Response::error(429, "too many new inquiries from here, try again later");
+            r.headers.push(("retry-after".into(), wait.to_string()));
+            return r;
+        }
+        self.limiter.failed(&key);
+        let body: Value = serde_json::from_str(&req.body).unwrap_or(json!({}));
+        let name = body["name"].as_str().unwrap_or("");
+        match self
+            .store
+            .start_inquiry(name, &inq.staff_channel, inq.bot_id)
+        {
+            Ok((token, ch)) => Response::json(201, &json!({"token": token, "channel": ch})),
+            Err(e) => from_err(e),
+        }
     }
 
     fn create_user(&self, actor: &User, body: &Value) -> Result<(u16, Value), Error> {

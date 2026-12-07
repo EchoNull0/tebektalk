@@ -42,15 +42,24 @@ fn limit_for(key: &str) -> u32 {
 }
 
 impl Limiter {
+    /// Like `blocked`, with one limit for all the keys.
+    pub fn blocked_after(&self, keys: &[String], limit: u32) -> Option<u64> {
+        self.blocked_with(keys, |_| limit)
+    }
+
     /// Seconds to wait if any key is over its limit.
     pub fn blocked(&self, keys: &[String]) -> Option<u64> {
+        self.blocked_with(keys, limit_for)
+    }
+
+    fn blocked_with(&self, keys: &[String], limit: impl Fn(&str) -> u32) -> Option<u64> {
         let now = Instant::now();
         let m = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         keys.iter()
             .filter_map(|k| {
                 let (n, start) = m.get(k)?;
                 let left = WINDOW.checked_sub(now.duration_since(*start))?;
-                (*n >= limit_for(k)).then(|| left.as_secs().max(1))
+                (*n >= limit(k)).then(|| left.as_secs().max(1))
             })
             .max()
     }

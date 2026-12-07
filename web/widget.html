@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>문의</title>
+<link rel="stylesheet" href="/widget.css">
+<script src="/widget.js" defer></script>
+</head>
+<body>
+<header><h1 id="title">문의</h1></header>
+<section id="intro" hidden>
+  <p id="notice"></p>
+  <form id="start">
+    <label>이름 또는 회사명 (선택) <input id="name" maxlength="40" autocomplete="organization"></label>
+    <button type="submit">문의 시작</button>
+    <p id="start-error" class="error" role="alert"></p>
+  </form>
+</section>
+<section id="chat" hidden>
+  <ol id="messages" aria-live="polite"></ol>
+  <form id="composer">
+    <textarea id="compose" rows="2" placeholder="메시지를 입력하세요" aria-label="메시지"></textarea>
+    <button type="submit">보내기</button>
+  </form>
+  <p id="conn" class="conn" role="status"></p>
+</section>
+<p id="closed" hidden>문의 기능이 꺼져 있습니다.</p>
+</body>
+</html>

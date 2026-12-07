@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use tokio::sync::watch;
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 pub const MAX_BODY_CHARS: usize = 8000;
 pub const MAX_DM_MEMBERS: usize = 8;
 /// Distinct reactions on one message.
@@ -266,15 +266,139 @@ impl Store {
     }
 
     pub fn create_session(&self, user_id: i64) -> Result<String> {
+        self.create_session_for(user_id, SESSION_SECS)
+    }
+
+    /// A session lasting `secs` (bot tokens are long-lived).
+    pub fn create_session_for(&self, user_id: i64, secs: i64) -> Result<String> {
         let token = random_token();
         let c = self.lock();
         let t = now();
         c.execute("DELETE FROM sessions WHERE expires_at < ?1", [t])?;
         c.execute(
             "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
-            params![token_hash(&token), user_id, t, t + SESSION_SECS],
+            params![token_hash(&token), user_id, t, t.saturating_add(secs)],
         )?;
         Ok(token)
+    }
+
+    pub fn user_by_name(&self, name: &str) -> Result<Option<User>> {
+        let c = self.lock();
+        Ok(c.query_row(
+            "SELECT id, name, display_name, role FROM users
+             WHERE workspace_id = ?1 AND name = ?2 AND disabled = 0",
+            params![WORKSPACE, name],
+            row_user,
+        )
+        .optional()?)
+    }
+
+    // ---- inquiries (website visitors) ----
+
+    /// A website visitor starts an inquiry: a guest account of their own and
+    /// a private channel with them, everyone in `staff_channel` and `bot`.
+    /// Returns the visitor's session token and the channel.
+    pub fn start_inquiry(
+        &self,
+        display_name: &str,
+        staff_channel: &str,
+        bot: Option<i64>,
+    ) -> Result<(String, Value)> {
+        let display: String = display_name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(40)
+            .collect();
+        let display = if display.is_empty() {
+            "방문자".to_string()
+        } else {
+            display
+        };
+        let suffix: String = crate::util::random_bytes::<8>()
+            .iter()
+            .map(|b| (b'a' + b % 26) as char)
+            .collect();
+        let name = format!("visitor-{suffix}");
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let staff: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM channels WHERE workspace_id = ?1 AND kind != 'dm' AND name = ?2",
+                params![WORKSPACE, staff_channel],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(staff) = staff else {
+            return Err(Error::Invalid("inquiries are not set up".to_string()));
+        };
+        tx.execute(
+            "INSERT INTO users (workspace_id, name, display_name, password_hash, role, created_at)
+             VALUES (?1, ?2, ?3, NULL, 'guest', ?4)",
+            params![WORKSPACE, name, display, now()],
+        )?;
+        let visitor = tx.last_insert_rowid();
+        let user = get_user(&tx, visitor)?;
+        emit(&tx, "user_created", None, None, true, &user.json())?;
+        tx.execute(
+            "INSERT INTO channels (workspace_id, kind, name, created_by, created_at)
+             VALUES (?1, 'private', ?2, ?3, ?4)",
+            params![WORKSPACE, format!("문의-{visitor}"), visitor, now()],
+        )?;
+        let ch = tx.last_insert_rowid();
+        let mut people: Vec<i64> = {
+            let mut st = tx.prepare("SELECT user_id FROM members WHERE channel_id = ?1")?;
+            st.query_map([staff], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?
+        };
+        people.push(visitor);
+        people.extend(bot);
+        people.sort_unstable();
+        people.dedup();
+        for p in &people {
+            add_member_row(&tx, ch, *p)?;
+        }
+        tx.execute(
+            "INSERT INTO inquiries (channel_id, visitor_id, created_at) VALUES (?1, ?2, ?3)",
+            params![ch, visitor, now()],
+        )?;
+        let chj = channel_json(&tx, ch)?;
+        let seq = emit(
+            &tx,
+            "channel_created",
+            Some(ch),
+            None,
+            false,
+            &json!({"channel": chj}),
+        )?;
+        let token = random_token();
+        let t = now();
+        tx.execute(
+            "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![token_hash(&token), visitor, t, t + SESSION_SECS],
+        )?;
+        self.committed(tx, Some(seq))?;
+        Ok((token, chj))
+    }
+
+    /// The visitor of an inquiry channel and whether a person has taken
+    /// over from the bot.
+    pub fn inquiry(&self, channel_id: i64) -> Result<Option<(i64, bool)>> {
+        let c = self.lock();
+        Ok(c.query_row(
+            "SELECT visitor_id, handed_off FROM inquiries WHERE channel_id = ?1",
+            [channel_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+    }
+
+    pub fn hand_off(&self, channel_id: i64) -> Result<()> {
+        self.lock().execute(
+            "UPDATE inquiries SET handed_off = 1 WHERE channel_id = ?1",
+            [channel_id],
+        )?;
+        Ok(())
     }
 
     pub fn session_user(&self, token: &str) -> Result<Option<User>> {
@@ -848,6 +972,15 @@ impl Store {
         if !is_member(c, channel_id, actor.id)? {
             return Err(Error::NotFound);
         }
+        // Anyone on the internet can become a website visitor: no files.
+        let visitor: bool = c.query_row(
+            "SELECT count(*) > 0 FROM inquiries WHERE visitor_id = ?1",
+            [actor.id],
+            |r| r.get(0),
+        )?;
+        if visitor {
+            return Err(Error::Forbidden);
+        }
         Ok(())
     }
 
@@ -1310,6 +1443,20 @@ fn migrate(c: &Connection) -> Result<()> {
             ALTER TABLE files ADD COLUMN storage TEXT NOT NULL DEFAULT 'disk'
                 CHECK (storage IN ('disk', 'p2p'));
             UPDATE meta SET value = '5' WHERE key = 'schema_version';
+            COMMIT;",
+        )?;
+    }
+    if v < 6 {
+        // Website inquiries: a visitor's channel, and whether staff took over.
+        c.execute_batch(
+            "BEGIN;
+            CREATE TABLE inquiries (
+                channel_id INTEGER PRIMARY KEY REFERENCES channels(id),
+                visitor_id INTEGER NOT NULL REFERENCES users(id),
+                handed_off INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+            UPDATE meta SET value = '6' WHERE key = 'schema_version';
             COMMIT;",
         )?;
     }

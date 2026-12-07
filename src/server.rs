@@ -39,6 +39,7 @@ impl App {
                 store,
                 limiter: crate::limit::Limiter::default(),
                 hub: Arc::new(crate::signal::Hub::default()),
+                inquiry: std::sync::OnceLock::new(),
             },
         })
     }
@@ -105,6 +106,14 @@ async fn respond(
     };
     if request_base.method == "GET"
         && let Some(r) = crate::web::asset(&request_base.path)
+    {
+        return Ok(build(r));
+    }
+    if request_base.method == "GET"
+        && let Some(r) = crate::web::widget_asset(
+            &request_base.path,
+            app.api.inquiry.get().map(|i| i.widget_origins.as_slice()),
+        )
     {
         return Ok(build(r));
     }
@@ -186,6 +195,7 @@ async fn upload(app: Arc<App>, req: hyper::Request<Incoming>, r: Request) -> Hyp
     {
         Ok(Ok(())) => {}
         Ok(Err(crate::store::Error::NotFound)) => return err(404, "not found"),
+        Ok(Err(crate::store::Error::Forbidden)) => return err(403, "forbidden"),
         _ => return err(500, "internal error"),
     }
     let mime = crate::files::clean_mime(r.content_type.as_deref());
@@ -316,10 +326,15 @@ async fn websocket(app: Arc<App>, mut req: hyper::Request<Incoming>) -> HyperRes
     ) {
         return build(Response::error(403, "cross-origin request refused"));
     }
+    // The website widget runs in a third-party frame, where cookies may be
+    // blocked and a WebSocket cannot carry an Authorization header: it gives
+    // its token in the query instead.
+    let query_token = query_param(req.uri().query().unwrap_or(""), "access_token");
     let Some(token) = session_token(
         header(&req, "authorization").as_deref(),
         header(&req, "cookie").as_deref(),
-    ) else {
+    )
+    .or(query_token) else {
         return build(Response::error(401, "sign in first"));
     };
     let store = app.store().clone();

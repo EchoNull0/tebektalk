@@ -70,3 +70,16 @@ proxy for anything but a local test.
   public address. Browsers behind strict NATs (some mobile networks) need a
   TURN relay, given with `--ice-servers`; without one, a direct transfer
   between them fails and says so.
+- Website inquiries: start with `--inquiries sales --widget-origins
+  "https://www.example.com"` and put
+  `<script src="https://CHAT-HOST/embed.js" async></script>` on the site. A
+  visitor gets a button that opens a chat window; each inquiry becomes a
+  private channel with everyone in the `sales` channel. A built-in scenario
+  bot answers first (no AI, no outside service; replace its text with
+  `--inquiry-scenario FILE`, see `web/inquiry-scenario.json`) and steps
+  aside when the visitor asks for a person or someone from staff answers.
+  Visitors see only their own conversation and cannot upload files; new
+  inquiries are limited per address.
+- Bots: `tebektalk bot add NAME` prints a token; a program uses it as
+  `Authorization: Bearer …` with the same API and event stream as the web
+  client.

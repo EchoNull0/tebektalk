@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod bot;
 pub mod files;
 pub mod limit;
 pub mod server;
