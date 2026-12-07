@@ -314,7 +314,7 @@ async fn upload_attach_download_and_delete() {
 }
 
 #[tokio::test]
-async fn only_plain_images_and_videos_are_shown_inline() {
+async fn only_plain_images_and_media_are_shown_inline() {
     let s = start("types", true).await;
     let (ta, _) = login(&s.addr, &s.store, "ana", Role::Member).await;
     let ch = post_json(&s.addr, &ta, "/api/channels", &json!({"name": "team"}))
@@ -328,6 +328,10 @@ async fn only_plain_images_and_videos_are_shown_inline() {
         ("a.mp4", "video/mp4", true),
         ("a.webm", "video/webm", true),
         ("a.mov", "video/quicktime", false),
+        ("a.mp3", "audio/mpeg", true),
+        ("a.m4a", "audio/x-m4a", true),
+        ("a.ogg", "audio/ogg", true),
+        ("a.wma", "audio/x-ms-wma", false),
         ("a.svg", "image/svg+xml", false),
         ("a.html", "text/html", false),
         ("a.png", "text/html; charset=utf-8", false),

@@ -422,6 +422,31 @@ try:
         check("an attached video loads in place for the other person", True)
         expect(a.locator("#composer .chip")).to_have_count(0, timeout=T)
 
+        # a voice clip plays in place too: record WebM audio from an oscillator
+        clip = bytes(a.evaluate("""async () => {
+          const ctx = new AudioContext(); const osc = ctx.createOscillator();
+          const dst = ctx.createMediaStreamDestination(); osc.connect(dst); osc.start();
+          const rec = new MediaRecorder(dst.stream, { mimeType: "audio/webm" });
+          const parts = []; rec.ondataavailable = (e) => parts.push(e.data);
+          const done = new Promise((r) => { rec.onstop = r; });
+          rec.start(); await new Promise((r) => setTimeout(r, 600));
+          rec.stop(); await done; osc.stop(); await ctx.close();
+          return [...new Uint8Array(await new Blob(parts).arrayBuffer())];
+        }"""))
+        a.set_input_files("#composer input[type=file]", files=[
+            {"name": "음성 메모.webm", "mimeType": "audio/webm", "buffer": clip},
+        ])
+        expect(a.locator("#composer .chip")).to_have_count(1, timeout=T)
+        a.fill("#compose", "음성 보냅니다")
+        a.press("#compose", "Enter")
+        amsg = b.locator("#messages li", has=b.locator(".body", has_text="음성 보냅니다"))
+        expect(amsg.locator(".files audio")).to_have_count(1, timeout=T)
+        expect(amsg.locator(".files a.file")).to_contain_text("음성 메모.webm", timeout=T)
+        poll(b, """(() => { const x = [...document.querySelectorAll('#messages .files audio')].pop();
+                  return x && x.readyState >= 1 && !x.error; })()""")
+        check("an attached voice clip loads in place for the other person", True)
+        expect(a.locator("#composer .chip")).to_have_count(0, timeout=T)
+
         # the built-in STUN server answers a real Binding request
         import socket, struct
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

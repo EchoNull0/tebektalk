@@ -593,6 +593,9 @@ function react(m, emoji, add) {
   return act("POST", `/api/messages/${m.id}/reactions`, { emoji, add }).then((r) => r && updateMessage(r));
 }
 
+// Must match the audio part of inline_type in src/files.rs.
+const AUDIO_TYPES = ["audio/mpeg", "audio/mp4", "audio/x-m4a", "audio/ogg", "audio/webm", "audio/wav"];
+
 function messageItem(m, extraClass, inThread) {
   const li = el("li", { "data-id": String(m.id ?? ""), class: extraClass || "" },
     el("span", { class: "who", text: userName(m.user_id) }),
@@ -619,6 +622,12 @@ function messageItem(m, extraClass, inThread) {
         return el("div", { class: "video" },
           el("video", { src: url, controls: "", preload: "metadata", playsinline: "", title: f.name }),
           el("a", { href: url, class: "file", download: f.name }, `🎬 ${f.name} `,
+            el("span", { class: "size", text: fmtSize(f.size) })));
+      }
+      if (AUDIO_TYPES.includes(f.type)) {
+        return el("div", { class: "audio" },
+          el("audio", { src: url, controls: "", preload: "metadata", title: f.name }),
+          el("a", { href: url, class: "file", download: f.name }, `🎵 ${f.name} `,
             el("span", { class: "size", text: fmtSize(f.size) })));
       }
       return el("a", { href: url, class: "file", download: f.name }, `📄 ${f.name} `,
