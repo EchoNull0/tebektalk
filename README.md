@@ -3,10 +3,10 @@
 A self-hosted team chat server: one binary, one SQLite file, no user or
 message limits, single sign-on included.
 
-> **Status: early development (stage 3 of 8).** Accounts, channels, direct
+> **Status: early development (stage 4 of 8).** Accounts, channels, direct
 > messages, threads, reactions, editing and deleting, mentions, unread counts
-> kept on the server, a resumable event stream and a web client. Not yet:
-> files, search, single sign-on, notifications.
+> kept on the server, search that works for Korean, a resumable event stream
+> and a web client. Not yet: files, single sign-on, notifications.
 
 Copyright (c) TEBEKNET LLC. Licensed under AGPL-3.0-only (see `LICENSE`);
 commercial licences are available — company@tebek.net.
@@ -43,3 +43,8 @@ proxy for anything but a local test.
 - `POST /api/channels/ID/read` (`{"message_id"}`) moves your read position
   forward; `/api/state` gives `unread` and `mentions` per channel, and your
   other devices get a `read_updated` event.
+- `GET /api/search?q=…` (`channel`, `before`, `limit` optional): messages
+  containing every word of the query, newest first, from channels you may
+  read. Any part of a word of two or more characters is found, so `서버`
+  finds `서버가` and `서버에서`; case and accents are ignored, punctuation is
+  not searched.

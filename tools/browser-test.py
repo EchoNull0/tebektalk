@@ -248,13 +248,38 @@ try:
         expect(b_msg.locator("button.replies")).to_have_text("2 replies", timeout=T)
         check("deletion leaves a trace and keeps the thread", True)
 
+        # search: Korean word inside a longer form, then a reply in a thread
+        a.fill("#search-input", "서버")
+        a.press("#search-input", "Enter")
+        hit = a.locator("#search-results li", has_text="잘 됩니다")
+        expect(hit).to_be_visible(timeout=T)
+        expect(hit.locator("mark")).to_have_text("서버", timeout=T)
+        check("search finds 서버 inside 서버가, marked", True)
+        a.fill("#search-input", "볼게요")
+        a.press("#search-input", "Enter")
+        hit = a.locator("#search-results li", has_text="확인해 볼게요")
+        expect(hit).to_be_visible(timeout=T)
+        expect(hit.locator(".where")).to_have_text("# general · in a thread", timeout=T)
+        hit.click()
+        expect(a.locator("#thread-messages .body", has_text="확인해 볼게요")).to_be_visible(timeout=T)
+        expect(a.locator("#search")).to_be_hidden(timeout=T)
+        check("a search result opens its thread", True)
+        a.fill("#search-input", "없는단어입니다")
+        a.press("#search-input", "Enter")
+        expect(a.locator("#search-status")).to_have_text("No messages found.", timeout=T)
+        a.fill("#search-input", "a")
+        a.press("#search-input", "Enter")
+        expect(a.locator("#search-status")).to_have_text("search: use a word of at least two characters", timeout=T)
+        check("empty and too-short searches say so", True)
+        a.click("#search-close")
+
         # sign out ends the session for the stream too
         b.click("#logout")
         expect(b.locator("#login")).to_be_visible(timeout=T)
         check("sign out returns to the sign-in form", True)
 
         check("no script errors: " + "; ".join(errors[:3]),
-              not [e for e in errors if "401" not in e and "Failed to load resource" not in e and "WebSocket" not in e])
+              not [e for e in errors if "401" not in e and "400" not in e and "Failed to load resource" not in e and "WebSocket" not in e])
         browser.close()
 finally:
     server.terminate()

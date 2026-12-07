@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use tokio::sync::watch;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 pub const MAX_BODY_CHARS: usize = 8000;
 pub const MAX_DM_MEMBERS: usize = 8;
 /// Distinct reactions on one message.
@@ -516,6 +516,7 @@ impl Store {
         )?;
         let mid = tx.last_insert_rowid();
         set_mentions(&tx, mid, channel_id, &mention_names)?;
+        index_message(&tx, mid, Some(body))?;
         // Posting means having read the channel up to here.
         tx.execute(
             "UPDATE members SET last_read = max(last_read, ?1) WHERE channel_id = ?2 AND user_id = ?3",
@@ -566,6 +567,7 @@ impl Store {
             params![body, now_ms(), all, message_id],
         )?;
         set_mentions(&tx, message_id, m.channel_id, &names)?;
+        index_message(&tx, message_id, Some(body))?;
         scrub_events(&tx, message_id, m.channel_id)?;
         let seq = emit_message_updated(&tx, message_id)?;
         let msg = message_json(&tx, message_id)?;
@@ -591,6 +593,7 @@ impl Store {
         )?;
         tx.execute("DELETE FROM reactions WHERE message_id = ?1", [message_id])?;
         tx.execute("DELETE FROM mentions WHERE message_id = ?1", [message_id])?;
+        index_message(&tx, message_id, None)?;
         scrub_events(&tx, message_id, m.channel_id)?;
         let seq = emit_message_updated(&tx, message_id)?;
         let msg = message_json(&tx, message_id)?;
@@ -673,6 +676,53 @@ impl Store {
         let seq = emit(&tx, "read_updated", None, Some(actor.id), false, &pos)?;
         self.committed(tx, Some(seq))?;
         Ok(pos)
+    }
+
+    /// Messages (replies included) matching every term of `query`, newest
+    /// first, from channels the actor may read; optionally one channel, and
+    /// older than `before` (a message id).
+    pub fn search(
+        &self,
+        actor: &User,
+        query: &str,
+        channel_id: Option<i64>,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<Value>> {
+        let q = SearchQuery::parse(query)?;
+        let c = self.lock();
+        if let Some(ch) = channel_id
+            && !may_read(&c, actor, ch)?
+        {
+            return Err(Error::NotFound);
+        }
+        let mut sql = String::from(
+            "SELECT m.id FROM search s JOIN messages m ON m.id = s.rowid
+             WHERE search MATCH ?1 AND s.rowid < ?2 AND m.deleted_at IS NULL
+               AND (m.channel_id IN (SELECT channel_id FROM members WHERE user_id = ?3)
+                    OR (?4 AND m.channel_id IN
+                        (SELECT id FROM channels WHERE workspace_id = ?5 AND kind = 'public')))
+               AND (?6 IS NULL OR m.channel_id = ?6)",
+        );
+        let mut args: Vec<rusqlite::types::Value> = vec![
+            q.fts.clone().into(),
+            before.unwrap_or(i64::MAX).into(),
+            actor.id.into(),
+            (actor.role != Role::Guest).into(),
+            WORKSPACE.into(),
+            channel_id.map_or(rusqlite::types::Value::Null, Into::into),
+            (limit.clamp(1, 100) as i64).into(),
+        ];
+        for short in &q.short {
+            args.push(format!("%{}%", like_escape(short)).into());
+            sql += &format!(" AND m.body LIKE ?{} ESCAPE '\\'", args.len());
+        }
+        sql += " ORDER BY s.rowid DESC LIMIT ?7";
+        let mut st = c.prepare(&sql)?;
+        let ids: Vec<i64> = st
+            .query_map(rusqlite::params_from_iter(args), |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        ids.into_iter().map(|id| message_json(&c, id)).collect()
     }
 
     /// A thread: its root and replies, oldest first. Given a reply, the
@@ -953,6 +1003,135 @@ fn migrate(c: &Connection) -> Result<()> {
             CREATE INDEX mentions_message ON mentions (message_id);
             UPDATE meta SET value = '2' WHERE key = 'schema_version';
             COMMIT;",
+        )?;
+    }
+    if v < 3 {
+        // Search index: see `search_tokens`.
+        c.execute_batch(
+            "BEGIN;
+            CREATE VIRTUAL TABLE search USING fts5(
+                t, content = '', contentless_delete = 1,
+                tokenize = 'unicode61 remove_diacritics 2');",
+        )?;
+        let fill = (|| -> Result<()> {
+            let mut st = c.prepare("SELECT id, body FROM messages WHERE deleted_at IS NULL")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, body) = row?;
+                index_message(c, id, Some(&body))?;
+            }
+            c.execute(
+                "UPDATE meta SET value = '3' WHERE key = 'schema_version'",
+                [],
+            )?;
+            Ok(())
+        })();
+        match fill {
+            Ok(()) => c.execute_batch("COMMIT;")?,
+            Err(e) => {
+                let _ = c.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---- search ----
+//
+// Korean attaches particles and endings to words ("서버가", "서버에서"), so
+// whole-word tokens do not find "서버" inside them, and a trigram index
+// cannot look up the many two-syllable words. Instead every word is indexed
+// as its overlapping two-character pieces ("서버가" -> "서버" "버가") and a
+// search term becomes the phrase of its own pieces: any substring of two or
+// more characters within a word is then found, in any script. Measured on a
+// million generated Korean messages, it matched a full LIKE scan exactly, in
+// well under a millisecond, with an index smaller than the trigram one
+// (project notes, stage 4). Punctuation separates words and is not searched.
+
+/// Index tokens for a text: two-character pieces of each word; a
+/// one-character word is kept whole.
+pub fn search_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for word in text.split(|c: char| !c.is_alphanumeric()) {
+        let cs: Vec<char> = word.chars().flat_map(char::to_lowercase).collect();
+        match cs.len() {
+            0 => {}
+            1 => out.push(cs[0].to_string()),
+            _ => out.extend(cs.windows(2).map(|w| w.iter().collect::<String>())),
+        }
+    }
+    out
+}
+
+pub const MAX_SEARCH_CHARS: usize = 200;
+pub const MAX_SEARCH_TERMS: usize = 10;
+
+#[derive(Debug, PartialEq)]
+pub struct SearchQuery {
+    /// FTS5 query: one phrase per term, all required.
+    pub fts: String,
+    /// One-character terms, which the index cannot look up; matched with
+    /// LIKE among the other terms' results.
+    pub short: Vec<String>,
+}
+
+impl SearchQuery {
+    pub fn parse(query: &str) -> Result<SearchQuery> {
+        if query.chars().count() > MAX_SEARCH_CHARS {
+            return Err(Error::Invalid(format!(
+                "search: at most {MAX_SEARCH_CHARS} characters"
+            )));
+        }
+        let terms: Vec<&str> = query.split_whitespace().collect();
+        if terms.len() > MAX_SEARCH_TERMS {
+            return Err(Error::Invalid(format!(
+                "search: at most {MAX_SEARCH_TERMS} words"
+            )));
+        }
+        let mut phrases = Vec::new();
+        let mut short = Vec::new();
+        for term in terms {
+            let words: Vec<&str> = term
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect();
+            if words.is_empty() {
+                continue;
+            }
+            if words.iter().all(|w| w.chars().count() == 1) {
+                short.extend(words.iter().map(|w| w.to_lowercase()));
+                continue;
+            }
+            // Tokens are letters and digits only, so they cannot break out
+            // of the quotes.
+            phrases.push(format!("\"{}\"", search_tokens(term).join(" ")));
+        }
+        if phrases.is_empty() {
+            return Err(Error::Invalid(
+                "search: use a word of at least two characters".to_string(),
+            ));
+        }
+        Ok(SearchQuery {
+            fts: phrases.join(" AND "),
+            short,
+        })
+    }
+}
+
+fn like_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+/// Replaces a message's entry in the search index (`None`: removes it).
+fn index_message(c: &Connection, id: i64, body: Option<&str>) -> Result<()> {
+    c.execute("DELETE FROM search WHERE rowid = ?1", [id])?;
+    if let Some(b) = body {
+        c.execute(
+            "INSERT INTO search (rowid, t) VALUES (?1, ?2)",
+            params![id, search_tokens(b).join(" ")],
         )?;
     }
     Ok(())

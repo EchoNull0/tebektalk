@@ -608,6 +608,7 @@ async function openThread(id) {
   const same = S.thread && S.thread.root.id === t.root.id;
   S.thread = { root: t.root, replies: t.replies, channel: t.root.channel_id };
   for (const r of t.replies) seen(t.root.channel_id, r);
+  closeSearch();
   $("app").classList.add("thread-open");
   $("thread").hidden = false;
   renderThread(!same);
@@ -636,5 +637,87 @@ function renderThread(toBottom) {
 }
 
 $("thread-close").addEventListener("click", closeThread);
+
+// ---------- search ----------
+
+const SR = { q: "", oldest: null };
+
+function closeSearch() {
+  $("search").hidden = true;
+  $("app").classList.remove("search-open");
+}
+
+// The query's words marked in a result. Text nodes and <mark> only.
+function markTerms(text, q) {
+  const terms = q.toLowerCase().split(/\s+/).filter((t) => t.length >= 2);
+  const lower = text.toLowerCase();
+  const out = [];
+  let i = 0;
+  while (i < text.length) {
+    let best = -1, len = 0;
+    for (const t of terms) {
+      const j = lower.indexOf(t, i);
+      if (j >= 0 && (best < 0 || j < best)) { best = j; len = t.length; }
+    }
+    if (best < 0 || lower.length !== text.length) break;
+    out.push(text.slice(i, best), el("mark", { text: text.slice(best, best + len) }));
+    i = best + len;
+  }
+  out.push(text.slice(i));
+  return out;
+}
+
+function resultItem(m) {
+  const ch = S.channels.get(m.channel_id);
+  const where = (ch ? channelTitle(ch) : "") + (m.thread_root ? " · in a thread" : "");
+  const li = el("li", { "data-id": String(m.id), tabindex: "0" },
+    el("span", { class: "where", text: where }),
+    el("span", { class: "who", text: userName(m.user_id) }),
+    el("time", { datetime: new Date(m.created_at).toISOString(), text: new Date(m.created_at).toLocaleString() }),
+    el("div", { class: "body" }, ...markTerms(m.body, SR.q)));
+  const go = async () => {
+    closeSearch();
+    if (S.current !== m.channel_id) await openChannel(m.channel_id);
+    if (m.thread_root) openThread(m.thread_root);
+  };
+  li.addEventListener("click", go);
+  li.addEventListener("keydown", (ev) => { if (ev.key === "Enter") go(); });
+  return li;
+}
+
+async function runSearch(more) {
+  const q = SR.q;
+  const before = more && SR.oldest ? `&before=${SR.oldest}` : "";
+  $("search-status").textContent = more ? "" : "Searching…";
+  let res;
+  try {
+    res = await api("GET", `/api/search?q=${encodeURIComponent(q)}&limit=20${before}`);
+  } catch (e) {
+    if (q === SR.q) { $("search-status").textContent = e.message; $("search-results").replaceChildren(); $("search-more").hidden = true; }
+    return;
+  }
+  if (q !== SR.q) return; // a newer search started
+  const items = res.results.map(resultItem);
+  if (more) $("search-results").append(...items); else $("search-results").replaceChildren(...items);
+  if (res.results.length) SR.oldest = res.results[res.results.length - 1].id;
+  const n = $("search-results").children.length;
+  $("search-status").textContent = n ? "" : "No messages found.";
+  $("search-more").hidden = res.results.length < 20;
+}
+
+$("search-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const q = $("search-input").value.trim();
+  if (!q) return;
+  closeThread();
+  SR.q = q;
+  SR.oldest = null;
+  $("search-title").textContent = `Search: ${q}`;
+  $("search").hidden = false;
+  $("app").classList.add("search-open");
+  runSearch(false);
+});
+$("search-more").addEventListener("click", () => runSearch(true));
+$("search-close").addEventListener("click", closeSearch);
 
 start();

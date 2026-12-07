@@ -222,6 +222,19 @@ impl Api {
                     .react(&user, parse_id(id), emoji, add)
                     .map(|m| (200, m))
             }
+            (["api", "search"], "GET") => {
+                let q = query_param(&req.query, "q")
+                    .map(|s| url_decode(&s))
+                    .unwrap_or_default();
+                let channel = query_param(&req.query, "channel").and_then(|s| s.parse().ok());
+                let before = query_param(&req.query, "before").and_then(|s| s.parse().ok());
+                let limit = query_param(&req.query, "limit")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(20);
+                self.store
+                    .search(&user, &q, channel, before, limit)
+                    .map(|v| (200, json!({"results": v})))
+            }
             (["api", "messages", id, "thread"], "GET") => {
                 self.store.thread(&user, parse_id(id)).map(|t| (200, t))
             }
@@ -302,4 +315,45 @@ impl Api {
 
 fn parse_id(s: &str) -> i64 {
     s.parse().unwrap_or(0)
+}
+
+/// Decodes a query-string value (`%XX` escapes, `+` as space). Invalid
+/// escapes are kept as they are; invalid UTF-8 is replaced.
+pub fn url_decode(s: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        (b as char).to_digit(16).map(|d| d as u8)
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => match (hex(b[i + 1]), hex(b[i + 2])) {
+                (Some(h), Some(l)) => {
+                    out.push(h * 16 + l);
+                    i += 3;
+                    continue;
+                }
+                _ => out.push(b'%'),
+            },
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::url_decode;
+
+    #[test]
+    fn decodes_query_values() {
+        assert_eq!(url_decode("%EC%84%9C%EB%B2%84+a"), "서버 a");
+        assert_eq!(url_decode("100%"), "100%");
+        assert_eq!(url_decode("%zz%4"), "%zz%4");
+        assert_eq!(url_decode("%41"), "A");
+        assert_eq!(url_decode("%FF"), "\u{FFFD}");
+    }
 }

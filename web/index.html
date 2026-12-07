@@ -42,7 +42,8 @@
     <ul id="browse"></ul>
   </nav>
   <section id="channel">
-    <header><h1 id="channel-title"></h1><span id="channel-members"></span></header>
+    <header><h1 id="channel-title"></h1><span id="channel-members"></span>
+      <form id="search-form" role="search"><input id="search-input" type="search" placeholder="Search" aria-label="Search messages" maxlength="200"></form></header>
     <div id="scroller">
       <button id="older" type="button" class="link" hidden>Load older messages</button>
       <ol id="messages" class="messages"></ol>
@@ -53,7 +54,15 @@
     </form>
     <div id="join-bar" hidden><button id="join" type="button">Join this channel</button></div>
   </section>
-  <aside id="thread" hidden aria-label="Thread">
+  <aside id="search" class="panel" hidden aria-label="Search results">
+    <header><h2 id="search-title">Search</h2><button id="search-close" type="button" class="link" aria-label="Close search">✕</button></header>
+    <div class="panel-scroller">
+      <p id="search-status" role="status"></p>
+      <ol id="search-results" class="messages"></ol>
+      <button id="search-more" type="button" class="link" hidden>More results</button>
+    </div>
+  </aside>
+  <aside id="thread" class="panel" hidden aria-label="Thread">
     <header><h2>Thread</h2><button id="thread-close" type="button" class="link" aria-label="Close thread">✕</button></header>
     <div id="thread-scroller">
       <ol id="thread-root" class="messages"></ol>

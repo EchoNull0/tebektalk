@@ -21,6 +21,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "mac
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "connect"] }
 
 [profile.dev.package."*"]
