@@ -1,4 +1,5 @@
-//! Failed sign-in limits, per client address and per account name.
+//! Failed sign-in limits, per client address and per account name, and a
+//! rate limit on WebRTC signals per person.
 //!
 //! The address limit is the tight one (password guessing from one place).
 //! The name limit is looser: it slows guessing spread across many addresses,
@@ -89,9 +90,76 @@ impl Limiter {
     }
 }
 
+/// Connection signals a person may send at once (a group call's start:
+/// three peers, each an offer or answer and a few dozen candidates).
+pub const SIGNAL_BURST: f64 = 200.0;
+/// Signals per second regained after a burst.
+pub const SIGNAL_RATE: f64 = 20.0;
+
+/// WebRTC signals per person (token bucket). Signals are cheap to accept but
+/// each is passed on to every open stream of the target, so one session
+/// must not be able to flood another person's chat with them.
+#[derive(Default)]
+pub struct SignalLimiter {
+    buckets: Mutex<HashMap<i64, (f64, Instant)>>,
+}
+
+impl SignalLimiter {
+    /// Takes one signal from `user`'s bucket; `Err(seconds)` to wait if empty.
+    pub fn take(&self, user: i64) -> Result<(), u64> {
+        self.take_at(user, Instant::now())
+    }
+
+    fn take_at(&self, user: i64, now: Instant) -> Result<(), u64> {
+        let mut m = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
+        if m.len() >= MAX_ENTRIES {
+            // Full buckets carry no state worth keeping.
+            m.retain(|_, (t, at)| refill(*t, *at, now) < SIGNAL_BURST);
+        }
+        let (tokens, at) = m.entry(user).or_insert((SIGNAL_BURST, now));
+        let t = refill(*tokens, *at, now);
+        *at = now;
+        if t >= 1.0 {
+            *tokens = t - 1.0;
+            Ok(())
+        } else {
+            *tokens = t;
+            Err(((1.0 - t) / SIGNAL_RATE).ceil().max(1.0) as u64)
+        }
+    }
+}
+
+fn refill(tokens: f64, at: Instant, now: Instant) -> f64 {
+    (tokens + now.saturating_duration_since(at).as_secs_f64() * SIGNAL_RATE).min(SIGNAL_BURST)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signals_burst_then_refill_per_person() {
+        let l = SignalLimiter::default();
+        let t0 = Instant::now();
+        for _ in 0..SIGNAL_BURST as usize {
+            assert!(l.take_at(1, t0).is_ok());
+        }
+        assert_eq!(l.take_at(1, t0), Err(1));
+        // someone else is not affected
+        assert!(l.take_at(2, t0).is_ok());
+        // a second later, SIGNAL_RATE more
+        let t1 = t0 + Duration::from_secs(1);
+        for _ in 0..SIGNAL_RATE as usize {
+            assert!(l.take_at(1, t1).is_ok());
+        }
+        assert!(l.take_at(1, t1).is_err());
+        // waiting long enough fills the bucket, but not beyond the burst
+        let t2 = t1 + Duration::from_secs(3600);
+        for _ in 0..SIGNAL_BURST as usize {
+            assert!(l.take_at(1, t2).is_ok());
+        }
+        assert!(l.take_at(1, t2).is_err());
+    }
 
     #[test]
     fn address_limit_then_block() {

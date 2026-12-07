@@ -102,6 +102,7 @@ pub fn same_origin(origin: Option<&str>, host: Option<&str>) -> bool {
 pub struct Api {
     pub store: Arc<Store>,
     pub limiter: crate::limit::Limiter,
+    pub signals: crate::limit::SignalLimiter,
     pub hub: Arc<crate::signal::Hub>,
     /// Website inquiries, when enabled (`--inquiries`).
     pub inquiry: std::sync::OnceLock<Inquiry>,
@@ -125,6 +126,12 @@ pub struct Inquiry {
     pub widget_origins: Vec<String>,
     /// Wakes the mailer when an inquiry is queued.
     pub wake: Arc<tokio::sync::Notify>,
+}
+
+fn too_many_signals(wait: u64) -> Response {
+    let mut r = Response::error(429, "too many connection signals, slow down");
+    r.headers.push(("retry-after".into(), wait.to_string()));
+    r
 }
 
 /// Inquiries per address in the limiter window (15 minutes).
@@ -312,6 +319,9 @@ impl Api {
                 let to = body["to"].as_i64().unwrap_or(0);
                 if body["data"].to_string().len() > 16 * 1024 {
                     return Response::error(413, "data: at most 16 KB");
+                }
+                if let Err(wait) = self.signals.take(user.id) {
+                    return too_many_signals(wait);
                 }
                 self.store.may_signal(&user, id, to).map(|_| {
                     let msg = json!({"type": "signal", "file_id": id, "from": user.id,
@@ -516,6 +526,9 @@ impl Api {
                 let to = body["to"].as_i64().unwrap_or(0);
                 if body["data"].to_string().len() > 16 * 1024 {
                     return Response::error(413, "data: at most 16 KB");
+                }
+                if let Err(wait) = self.signals.take(user.id) {
+                    return too_many_signals(wait);
                 }
                 self.store.may_call_signal(&user, id, to).map(|_| {
                     let msg = json!({"type": "call_signal", "call_id": id, "from": user.id,
