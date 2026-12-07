@@ -60,3 +60,17 @@ test("out of range and missing values are bounded", () => {
   assert.equal(readFace(result(mesh()), 0, 0), null);
   assert.equal(readFace(null, 640, 480), null);
 });
+
+test("the chosen look: known looks and whole hues only", () => {
+  const { clean, LOOKS } = ctx.window.Avatar;
+  assert.equal(LOOKS[2], "Bear");
+  const f = clean({ m: 0.2, k: 2, h: 210 });
+  assert.equal(f.k, 2);
+  assert.equal(f.h, 210);
+  // An older client sends no look: the first look, the colour from the id.
+  assert.deepEqual([clean({ m: 0 }).k, clean({ m: 0 }).h], [0, null]);
+  for (const bad of [{ k: 9, h: 360 }, { k: -1, h: -5 }, { k: 1.5, h: 2.5 }, { k: "1", h: "20" }]) {
+    const g = clean({ m: 0, ...bad });
+    assert.deepEqual([g.k, g.h], [0, null], JSON.stringify(bad));
+  }
+});

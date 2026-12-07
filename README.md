@@ -189,6 +189,8 @@ e-mail, else by user name. Or give one a password:
   fixed SHA-256 sums) and `serve --avatar-kit /srv/tebektalk-avatar`. The
   tracking runs in each browser; pages are then allowed to run WebAssembly
   (`'wasm-unsafe-eval'` in the CSP, still no JavaScript `eval`).
+  Pick a look (round, cat, bear, robot) and a colour during the call; the
+  browser remembers it.
 - Secret chats (one-to-one, end-to-end encrypted, like Telegram's secret
   chats): between two devices, with the Signal protocol's design (X3DH,
   then a Double Ratchet) on WebCrypto P-256 (`web/e2ee.js`). The server

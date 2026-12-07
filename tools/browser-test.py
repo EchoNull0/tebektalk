@@ -529,6 +529,13 @@ try:
                     f" && f.s > 0.6)((Avatar.state().remote[{ana_id}] || {{}}).face)")
         poll(b, followed)
         check("a tracked face reaches the other side: tilt, blink, smile", True)
+        # Ana picks a look and a colour: ben's side draws it, and ana's
+        # browser keeps the choice for the next call.
+        a.select_option("#call-avatar-look", label="Cat")
+        a.select_option("#call-avatar-colour", label="Blue")
+        poll(b, f"(f => f && f.k === 1 && f.h === 210)((Avatar.state().remote[{ana_id}] || {{}}).face)")
+        check("a chosen avatar look reaches the other side and is kept",
+              a.evaluate("JSON.parse(localStorage.getItem('tebektalk.avatar'))") == {"k": 1, "h": 210})
         a.evaluate("Avatar.feed(null)")
         a.click("#call-avatar")
         poll(a, "Avatar.state().videoSending === 1")
