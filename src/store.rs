@@ -689,6 +689,15 @@ impl Store {
         )?)
     }
 
+    /// Whether the subscription is still there (checked before a retry).
+    pub fn push_sub_exists(&self, id: i64) -> Result<bool> {
+        Ok(self.lock().query_row(
+            "SELECT EXISTS (SELECT 1 FROM push_subs WHERE id = ?1)",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// The push service said the subscription is gone.
     pub fn drop_push_sub(&self, id: i64) -> Result<()> {
         self.lock()
@@ -2449,6 +2458,7 @@ fn queue_push(
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct PushSub {
     pub id: i64,
     pub endpoint: String,

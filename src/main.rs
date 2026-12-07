@@ -189,6 +189,7 @@ fn setup_push(
         vapid,
         extra_hosts,
         preview,
+        retry_delays: tebektalk::webpush::RETRY_DELAYS.to_vec(),
         wake: Default::default(),
     });
     let _ = app.api.push.set(push.clone());

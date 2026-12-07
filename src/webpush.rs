@@ -14,8 +14,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use ring::{aead, hmac};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Record size written in the header. One record holds the whole payload.
 const RECORD_SIZE: u32 = 4096;
@@ -24,6 +25,19 @@ const RECORD_SIZE: u32 = 4096;
 pub const MAX_PLAINTEXT: usize = 4096 - 86 - 16 - 1;
 /// How long a push service keeps a notification for an offline browser.
 const TTL_SECS: u32 = 24 * 3600;
+/// Waits before each new try after a temporary failure (network error,
+/// 429, 5xx). After the last one the notification is given up.
+pub const RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+    Duration::from_secs(600),
+    Duration::from_secs(1800),
+];
+/// A push service's `Retry-After` is followed up to this long.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
+/// Notifications waiting for a retry, at most; more are given up.
+const MAX_PENDING_RETRIES: usize = 10_000;
 /// Push services every browser uses. A subscription naming another host is
 /// refused, so users cannot make the server POST to arbitrary addresses.
 pub const KNOWN_PUSH_HOSTS: &[&str] = &[
@@ -215,6 +229,8 @@ pub struct Push {
     /// Put the sender and text in notifications. Off: only "new message",
     /// so nothing of the conversation passes through the push service.
     pub preview: bool,
+    /// Normally [`RETRY_DELAYS`]; tests use shorter ones.
+    pub retry_delays: Vec<Duration>,
     pub wake: tokio::sync::Notify,
 }
 
@@ -270,7 +286,31 @@ pub enum Sent {
     Ok,
     /// The subscription is gone (404/410): forget it.
     Gone,
+    /// Temporary: try again later, not sooner than `after` if given.
+    Retry {
+        after: Option<Duration>,
+        why: String,
+    },
     Failed(String),
+}
+
+/// What a push service's answer means for this notification.
+pub fn outcome(status: u16, retry_after: Option<u64>, body: &[u8]) -> Sent {
+    let why = || {
+        format!(
+            "status {status}: {}",
+            String::from_utf8_lossy(&body[..body.len().min(200)])
+        )
+    };
+    match status {
+        200..=299 => Sent::Ok,
+        404 | 410 => Sent::Gone,
+        429 | 500..=599 => Sent::Retry {
+            after: retry_after.map(Duration::from_secs),
+            why: why(),
+        },
+        _ => Sent::Failed(why()),
+    }
 }
 
 pub async fn send(push: &Push, sub: &crate::store::PushSub, payload: &[u8]) -> Sent {
@@ -297,14 +337,12 @@ pub async fn send(push: &Push, sub: &crate::store::PushSub, payload: &[u8]) -> S
         ("content-type", "application/octet-stream".to_string()),
     ];
     match http_client::request("POST", &sub.endpoint, &headers, Some(body)).await {
-        Ok(r) if (200..300).contains(&r.status) => Sent::Ok,
-        Ok(r) if r.status == 404 || r.status == 410 => Sent::Gone,
-        Ok(r) => Sent::Failed(format!(
-            "status {}: {}",
-            r.status,
-            String::from_utf8_lossy(&r.body[..r.body.len().min(200)])
-        )),
-        Err(e) => Sent::Failed(e),
+        Ok(r) => outcome(r.status, r.retry_after, &r.body),
+        // Could not reach the push service, or it did not answer in time.
+        Err(e) => Sent::Retry {
+            after: None,
+            why: e,
+        },
     }
 }
 
@@ -319,11 +357,21 @@ fn shorten(s: &str, max: usize) -> String {
     }
 }
 
+/// The notification's tag: a newer one with the same tag replaces it.
+fn tag(note: &crate::store::PushNote) -> String {
+    match note {
+        crate::store::PushNote::Test => "test".to_string(),
+        crate::store::PushNote::Call { channel_id, .. } => format!("call{channel_id}"),
+        crate::store::PushNote::Secret { chat_id } => format!("s{chat_id}"),
+        crate::store::PushNote::Message { channel_id, .. } => format!("c{channel_id}"),
+    }
+}
+
 /// The notification a browser shows (read by `sw.js`).
 pub fn payload(push: &Push, note: &crate::store::PushNote) -> Vec<u8> {
     let v = match note {
         crate::store::PushNote::Test => {
-            json!({"title": "Tebektalk", "body": "알림이 켜졌습니다.", "tag": "test"})
+            json!({"title": "Tebektalk", "body": "알림이 켜졌습니다.", "tag": tag(note)})
         }
         crate::store::PushNote::Call {
             channel_id,
@@ -340,12 +388,12 @@ pub fn payload(push: &Push, note: &crate::store::PushNote) -> Vec<u8> {
             } else {
                 format!("{what}가 왔습니다.")
             };
-            json!({"title": "Tebektalk", "body": body, "tag": format!("call{channel_id}"),
+            json!({"title": "Tebektalk", "body": body, "tag": tag(note),
                    "channel_id": channel_id})
         }
         crate::store::PushNote::Secret { chat_id } => {
             json!({"title": "Tebektalk", "body": "새 비밀 메시지가 있습니다.",
-                   "tag": format!("s{chat_id}"), "secret_chat": chat_id})
+                   "tag": tag(note), "secret_chat": chat_id})
         }
         crate::store::PushNote::Message {
             channel_id,
@@ -368,7 +416,7 @@ pub fn payload(push: &Push, note: &crate::store::PushNote) -> Vec<u8> {
             } else {
                 ("Tebektalk".to_string(), "새 메시지가 있습니다.".to_string())
             };
-            json!({"title": title, "body": body, "tag": format!("c{channel_id}"),
+            json!({"title": title, "body": body, "tag": tag(note),
                    "channel_id": channel_id, "message_id": message_id})
         }
     };
@@ -382,10 +430,104 @@ pub fn payload(push: &Push, note: &crate::store::PushNote) -> Vec<u8> {
     b
 }
 
+/// A notification to one browser, sent or waiting to be sent again.
+struct Attempt {
+    /// Order of first sending; a later one with the same tag that got
+    /// through makes this one stale.
+    seq: u64,
+    tries: usize,
+    due: Instant,
+    user_id: i64,
+    always: bool,
+    tag: String,
+    sub: crate::store::PushSub,
+    body: Arc<Vec<u8>>,
+}
+
+struct Sender {
+    store: Arc<Store>,
+    push: Arc<Push>,
+    retries: Vec<Attempt>,
+    /// (subscription, tag) → newest seq delivered. Kept only while
+    /// retries wait, to drop the ones overtaken.
+    delivered: HashMap<(i64, String), u64>,
+}
+
+impl Sender {
+    async fn attempt(&mut self, mut a: Attempt) {
+        match send(&self.push, &a.sub, &a.body).await {
+            Sent::Ok => {
+                let e = self.delivered.entry((a.sub.id, a.tag)).or_insert(0);
+                *e = (*e).max(a.seq);
+            }
+            Sent::Gone => {
+                let s = self.store.clone();
+                let id = a.sub.id;
+                let _ = tokio::task::spawn_blocking(move || s.drop_push_sub(id)).await;
+            }
+            Sent::Failed(e) => eprintln!("push to subscription {}: {e}", a.sub.id),
+            Sent::Retry { after, why } => {
+                let Some(&wait) = self.push.retry_delays.get(a.tries) else {
+                    eprintln!(
+                        "push to subscription {}: {why}; gave up after {} tries",
+                        a.sub.id,
+                        a.tries + 1
+                    );
+                    return;
+                };
+                if self.retries.len() >= MAX_PENDING_RETRIES {
+                    eprintln!(
+                        "push to subscription {}: {why}; too many waiting, gave up",
+                        a.sub.id
+                    );
+                    return;
+                }
+                let wait = wait.max(after.unwrap_or_default().min(MAX_RETRY_AFTER));
+                eprintln!(
+                    "push to subscription {}: {why}; trying again in {}s",
+                    a.sub.id,
+                    wait.as_secs()
+                );
+                a.tries += 1;
+                a.due = Instant::now() + wait;
+                self.retries.push(a);
+            }
+        }
+    }
+
+    /// Whether a waiting retry should still go out.
+    async fn still_wanted(&self, a: &Attempt, hub: &Hub) -> bool {
+        if !a.always && hub.online(a.user_id) {
+            return false;
+        }
+        if self
+            .delivered
+            .get(&(a.sub.id, a.tag.clone()))
+            .is_some_and(|&d| d > a.seq)
+        {
+            return false;
+        }
+        let s = self.store.clone();
+        let id = a.sub.id;
+        matches!(
+            tokio::task::spawn_blocking(move || s.push_sub_exists(id)).await,
+            Ok(Ok(true))
+        )
+    }
+}
+
 /// Sends queued notifications. Someone with the chat open (a live event
-/// stream) sees the message there and is skipped.
+/// stream) sees the message there and is skipped. Temporary failures are
+/// tried again (in memory: a restart forgets them).
 pub async fn run(store: Arc<Store>, hub: Arc<Hub>, push: Arc<Push>) {
     let mut events = store.subscribe();
+    let mut out = Sender {
+        store: store.clone(),
+        push: push.clone(),
+        retries: Vec::new(),
+        delivered: HashMap::new(),
+    };
+    let mut seq = 0u64;
     loop {
         loop {
             let s = store.clone();
@@ -404,24 +546,48 @@ pub async fn run(store: Arc<Store>, hub: Arc<Hub>, push: Arc<Push>) {
                 if !job.always && hub.online(job.user_id) {
                     continue;
                 }
-                let body = payload(&push, &job.note);
-                for sub in &job.subs {
-                    match send(&push, sub, &body).await {
-                        Sent::Ok => {}
-                        Sent::Gone => {
-                            let s = store.clone();
-                            let id = sub.id;
-                            let _ = tokio::task::spawn_blocking(move || s.drop_push_sub(id)).await;
-                        }
-                        Sent::Failed(e) => eprintln!("push to subscription {}: {e}", sub.id),
-                    }
+                let body = Arc::new(payload(&push, &job.note));
+                let tag = tag(&job.note);
+                for sub in job.subs {
+                    seq += 1;
+                    out.attempt(Attempt {
+                        seq,
+                        tries: 0,
+                        due: Instant::now(),
+                        user_id: job.user_id,
+                        always: job.always,
+                        tag: tag.clone(),
+                        sub,
+                        body: body.clone(),
+                    })
+                    .await;
                 }
             }
         }
+        let now = Instant::now();
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut out.retries)
+            .into_iter()
+            .partition(|a| a.due <= now);
+        out.retries = later;
+        for a in due {
+            if out.still_wanted(&a, &hub).await {
+                out.attempt(a).await;
+            }
+        }
+        if out.retries.is_empty() {
+            out.delivered.clear();
+        }
+        let wait = out
+            .retries
+            .iter()
+            .map(|a| a.due.saturating_duration_since(Instant::now()))
+            .min()
+            .unwrap_or(Duration::from_secs(60))
+            .min(Duration::from_secs(60));
         tokio::select! {
             r = events.changed() => if r.is_err() { return },
             _ = push.wake.notified() => {}
-            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+            _ = tokio::time::sleep(wait) => {}
         }
     }
 }
@@ -510,11 +676,29 @@ mod tests {
     }
 
     #[test]
+    fn which_failures_are_tried_again() {
+        assert!(matches!(outcome(201, None, b""), Sent::Ok));
+        assert!(matches!(outcome(410, None, b""), Sent::Gone));
+        assert!(matches!(outcome(404, None, b""), Sent::Gone));
+        for s in [429, 500, 502, 503] {
+            assert!(matches!(outcome(s, None, b""), Sent::Retry { .. }), "{s}");
+        }
+        assert!(matches!(
+            outcome(503, Some(7), b""),
+            Sent::Retry { after: Some(d), .. } if d == Duration::from_secs(7)
+        ));
+        for s in [400, 401, 403, 413] {
+            assert!(matches!(outcome(s, None, b""), Sent::Failed(_)), "{s}");
+        }
+    }
+
+    #[test]
     fn only_known_push_services() {
         let push = Push {
             vapid: Vapid::from_secret(&[5u8; 32], None).unwrap(),
             extra_hosts: vec!["127.0.0.1".into()],
             preview: true,
+            retry_delays: RETRY_DELAYS.to_vec(),
             wake: Default::default(),
         };
         for ok in [

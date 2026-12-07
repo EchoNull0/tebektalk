@@ -8,13 +8,14 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tebektalk::store::{Role, Store};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 struct Delivery {
+    at: Instant,
     path: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
@@ -32,7 +33,16 @@ impl Delivery {
 
 type Inbox = Arc<Mutex<Vec<Delivery>>>;
 
-/// Answers 201, or 410 for paths starting with /gone (subscription expired).
+/// Waits between tries in these tests.
+const RETRY: [Duration; 3] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(150),
+];
+
+/// Answers 201, or by the path's first part: /gone 410 (subscription
+/// expired), /bad 400, /down always 503, /fail2 503 the first two times,
+/// /once and /later 503 with Retry-After: 1 the first time, /wait always that.
 async fn push_service() -> (u16, Inbox) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
@@ -66,12 +76,20 @@ async fn push_service() -> (u16, Inbox) {
                     .unwrap_or(0);
                 let mut body = vec![0u8; len];
                 r.read_exact(&mut body).await.unwrap();
-                let status = if path.starts_with("/gone") {
-                    "410 Gone"
-                } else {
-                    "201 Created"
+                let before = ib.lock().unwrap().iter().filter(|d| d.path == path).count();
+                let first = path.split('/').nth(1).unwrap_or("");
+                let (status, extra) = match (first, before) {
+                    ("gone", _) => ("410 Gone", ""),
+                    ("bad", _) => ("400 Bad Request", ""),
+                    ("down", _) => ("503 Service Unavailable", ""),
+                    ("fail2", 0 | 1) => ("503 Service Unavailable", ""),
+                    ("once" | "later", 0) | ("wait", _) => {
+                        ("503 Service Unavailable", "Retry-After: 1\r\n")
+                    }
+                    _ => ("201 Created", ""),
                 };
                 ib.lock().unwrap().push(Delivery {
+                    at: Instant::now(),
                     path,
                     headers,
                     body,
@@ -79,7 +97,7 @@ async fn push_service() -> (u16, Inbox) {
                 let _ = w
                     .write_all(
                         format!(
-                            "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            "HTTP/1.1 {status}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"
                         )
                         .as_bytes(),
                     )
@@ -106,6 +124,7 @@ async fn start(preview: bool) -> Server {
         .unwrap(),
         extra_hosts: vec!["127.0.0.1".into()],
         preview,
+        retry_delays: RETRY.to_vec(),
         wake: Default::default(),
     });
     let _ = app.api.push.set(push.clone());
@@ -384,6 +403,107 @@ async fn notifications_reach_offline_browsers() {
     assert_eq!((st, &r["removed"]), (200, &json!(true)));
     post(&alice, cid, "@bob 마지막", None).await;
     wait_for(&inbox, 6).await;
+}
+
+/// Deliveries to one path so far.
+fn to(inbox: &Inbox, path: &str) -> Vec<(Instant, Vec<u8>)> {
+    inbox
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|d| d.path == path)
+        .map(|d| (d.at, d.body.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn temporary_failures_are_tried_again() {
+    let (port, inbox) = push_service().await;
+    let s = start(true).await;
+    let a = &s.addr;
+    let (alice, _) = user(&s.store, "alice", "Alice");
+    let mut people = Vec::new();
+    for (i, path) in [
+        "/fail2/x", "/down/x", "/bad/x", "/once/x", "/later/x", "/wait/x",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (token, id) = user(&s.store, &format!("u{i}"), "");
+        let b = Browser::new(20 + i as u8, format!("http://127.0.0.1:{port}{path}"));
+        assert_eq!(
+            http(a, "POST", "/api/push/subscribe", &token, b.json())
+                .await
+                .0,
+            201
+        );
+        let (_, dm) = http(a, "POST", "/api/dms", &alice, json!({"user_ids": [id]})).await;
+        people.push((token, b, dm["id"].as_i64().unwrap(), path));
+    }
+    let say = |dm: i64, text: &str| {
+        let (a, alice, text) = (a.clone(), alice.clone(), text.to_string());
+        async move {
+            let (st, _) = http(
+                &a,
+                "POST",
+                "/api/messages",
+                &alice,
+                json!({"channel_id": dm, "body": text}),
+            )
+            .await;
+            assert_eq!(st, 201);
+        }
+    };
+    // "/later" fails once (503 with Retry-After: 1), then works.
+    let later = people.iter().find(|p| p.3 == "/later/x").unwrap();
+    say(later.2, "나중에").await;
+    for p in &people {
+        if p.3 != "/later/x" {
+            say(p.2, "안녕").await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    // "/once": the first try fails; a newer notification with the same tag
+    // gets through before the retry, which is then dropped as stale.
+    let once = people.iter().find(|p| p.3 == "/once/x").unwrap();
+    say(once.2, "새 소식").await;
+    // "/wait": turned off while the retry waits; it is not sent.
+    let wait = people.iter().find(|p| p.3 == "/wait/x").unwrap();
+    let (st, _) = http(
+        a,
+        "POST",
+        "/api/push/unsubscribe",
+        &wait.0,
+        json!({"endpoint": wait.1.endpoint}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+
+    // 503 twice, then delivered on the third try.
+    let got = to(&inbox, "/fail2/x");
+    assert_eq!(got.len(), 3);
+    let fail2 = &people[0].1;
+    let plain = tebektalk::webpush::decrypt(&fail2.secret, &fail2.auth, &got[2].1).unwrap();
+    assert!(String::from_utf8_lossy(&plain).contains("안녕"));
+    assert!(got[1].0 - got[0].0 >= RETRY[0]);
+    assert!(got[2].0 - got[1].0 >= RETRY[1]);
+    // Always down: the first try and one per delay, then given up.
+    assert_eq!(to(&inbox, "/down/x").len(), 1 + RETRY.len());
+    // 400 is not temporary.
+    assert_eq!(to(&inbox, "/bad/x").len(), 1);
+    // Retry-After is longer than the delay and is followed.
+    let got = to(&inbox, "/later/x");
+    assert_eq!(got.len(), 2);
+    assert!(got[1].0 - got[0].0 >= Duration::from_millis(950));
+    let plain = tebektalk::webpush::decrypt(&later.1.secret, &later.1.auth, &got[1].1).unwrap();
+    assert!(String::from_utf8_lossy(&plain).contains("나중에"));
+    // The stale one is not sent after the newer.
+    let got = to(&inbox, "/once/x");
+    assert_eq!(got.len(), 2);
+    let plain = tebektalk::webpush::decrypt(&once.1.secret, &once.1.auth, &got[1].1).unwrap();
+    assert!(String::from_utf8_lossy(&plain).contains("새 소식"));
+    assert_eq!(to(&inbox, "/wait/x").len(), 1);
 }
 
 #[tokio::test]

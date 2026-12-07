@@ -200,7 +200,13 @@ e-mail, else by user name. Or give one a password:
   `GET /api/push`, `POST /api/push/subscribe` (the browser's
   `PushSubscription.toJSON()`), `/api/push/unsubscribe` (`endpoint`),
   `/api/push/test`. Only the known push services' hosts are accepted as
-  endpoints, so the server cannot be made to post elsewhere.
+  endpoints, so the server cannot be made to post elsewhere. When a push
+  service is unreachable or answers 429 or 5xx, the notification is tried
+  again after 5 s, 30 s, 2 min, 10 min and 30 min (longer if the service's
+  `Retry-After` says so, up to an hour), then given up. A retry is dropped
+  if the person has come online, turned that browser's notifications off,
+  or a newer notification for the same chat got through first. Retries are
+  kept in memory, so a restart forgets them.
 - Calls: voice or video in a direct message (📞 📹 in its header), up to
   four people. Sound and picture go browser to browser (WebRTC, encrypted
   with DTLS-SRTP); the server passes the connection signals on without

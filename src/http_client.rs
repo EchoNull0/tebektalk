@@ -14,6 +14,8 @@ const MAX_BODY: usize = 1024 * 1024;
 pub struct Reply {
     pub status: u16,
     pub body: Vec<u8>,
+    /// `Retry-After` in seconds, if the server sent one in that form.
+    pub retry_after: Option<u64>,
 }
 
 // ring: the provider Tebekey uses; no post-quantum key exchange yet.
@@ -132,13 +134,22 @@ where
     });
     let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
+    let retry_after = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok());
     let body = Limited::new(resp.into_body(), MAX_BODY)
         .collect()
         .await
         .map_err(|_| "response too large or cut off".to_string())?
         .to_bytes()
         .to_vec();
-    Ok(Reply { status, body })
+    Ok(Reply {
+        status,
+        body,
+        retry_after,
+    })
 }
 
 #[cfg(test)]
