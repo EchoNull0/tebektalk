@@ -314,7 +314,7 @@ async fn upload_attach_download_and_delete() {
 }
 
 #[tokio::test]
-async fn only_plain_images_are_shown_inline() {
+async fn only_plain_images_and_videos_are_shown_inline() {
     let s = start("types", true).await;
     let (ta, _) = login(&s.addr, &s.store, "ana", Role::Member).await;
     let ch = post_json(&s.addr, &ta, "/api/channels", &json!({"name": "team"}))
@@ -325,6 +325,9 @@ async fn only_plain_images_are_shown_inline() {
     for (name, ctype, inline) in [
         ("a.png", "image/png", true),
         ("a.jpg", "image/jpeg", true),
+        ("a.mp4", "video/mp4", true),
+        ("a.webm", "video/webm", true),
+        ("a.mov", "video/quicktime", false),
         ("a.svg", "image/svg+xml", false),
         ("a.html", "text/html", false),
         ("a.png", "text/html; charset=utf-8", false),
@@ -336,9 +339,19 @@ async fn only_plain_images_are_shown_inline() {
         let disp = r.header("content-disposition").unwrap();
         assert_eq!(disp.starts_with("inline"), inline, "{name} {ctype}: {disp}");
         let ct = r.header("content-type").unwrap();
-        if !inline {
+        if inline {
+            assert_eq!(ct, ctype, "{name}");
+        } else {
             assert_eq!(ct, "application/octet-stream", "{name} {ctype}");
         }
+        assert_eq!(
+            r.header("x-content-type-options").as_deref(),
+            Some("nosniff")
+        );
+        assert!(
+            r.header("content-security-policy")
+                .is_some_and(|c| c.contains("sandbox"))
+        );
     }
     // A name cannot carry a path or break the header.
     let f = upload(&s.addr, &ta, ch, "../../etc/pass\r\nwd", "text/plain", b"x")

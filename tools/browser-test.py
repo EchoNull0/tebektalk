@@ -392,6 +392,36 @@ try:
               dl.value.suggested_filename == "회의록 1.txt" and open(path, "rb").read() == "회의록 내용".encode())
         expect(a.locator("#composer .chip")).to_have_count(0, timeout=T)
 
+        # a video plays in place: record a short WebM from a canvas, send it,
+        # and the other side's <video> loads its frames from the server
+        webm = bytes(a.evaluate("""async () => {
+          const c = document.createElement("canvas"); c.width = 64; c.height = 48;
+          const g = c.getContext("2d");
+          const rec = new MediaRecorder(c.captureStream(15), { mimeType: "video/webm" });
+          const parts = []; rec.ondataavailable = (e) => parts.push(e.data);
+          const done = new Promise((r) => { rec.onstop = r; });
+          rec.start();
+          for (let i = 0; i < 12; i++) {
+            g.fillStyle = `hsl(${i * 30},80%,50%)`; g.fillRect(0, 0, 64, 48);
+            await new Promise((r) => setTimeout(r, 70));
+          }
+          rec.stop(); await done;
+          return [...new Uint8Array(await new Blob(parts).arrayBuffer())];
+        }"""))
+        a.set_input_files("#composer input[type=file]", files=[
+            {"name": "화면.webm", "mimeType": "video/webm", "buffer": webm},
+        ])
+        expect(a.locator("#composer .chip")).to_have_count(1, timeout=T)
+        a.fill("#compose", "영상 보냅니다")
+        a.press("#compose", "Enter")
+        vmsg = b.locator("#messages li", has=b.locator(".body", has_text="영상 보냅니다"))
+        expect(vmsg.locator(".files video")).to_be_visible(timeout=T)
+        expect(vmsg.locator(".files a.file")).to_contain_text("화면.webm", timeout=T)
+        poll(b, """(() => { const v = [...document.querySelectorAll('#messages .files video')].pop();
+                  return v && v.readyState >= 1 && v.videoWidth === 64 && !v.error; })()""")
+        check("an attached video loads in place for the other person", True)
+        expect(a.locator("#composer .chip")).to_have_count(0, timeout=T)
+
         # the built-in STUN server answers a real Binding request
         import socket, struct
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

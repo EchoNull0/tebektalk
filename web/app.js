@@ -614,6 +614,13 @@ function messageItem(m, extraClass, inThread) {
         return el("a", { href: url, target: "_blank", rel: "noopener", class: "image" },
           el("img", { src: url, alt: f.name, loading: "lazy" }));
       }
+      if (["video/mp4", "video/webm"].includes(f.type)) {
+        // Played in place; the server answers Range requests, so seeking works.
+        return el("div", { class: "video" },
+          el("video", { src: url, controls: "", preload: "metadata", playsinline: "", title: f.name }),
+          el("a", { href: url, class: "file", download: f.name }, `🎬 ${f.name} `,
+            el("span", { class: "size", text: fmtSize(f.size) })));
+      }
       return el("a", { href: url, class: "file", download: f.name }, `📄 ${f.name} `,
         el("span", { class: "size", text: fmtSize(f.size) }));
     })));

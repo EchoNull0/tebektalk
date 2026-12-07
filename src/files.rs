@@ -111,11 +111,13 @@ impl Files {
 
 /// Types shown inline in the browser. Everything else is downloaded, never
 /// rendered: an uploaded HTML or SVG file could otherwise run script on this
-/// origin.
+/// origin. Videos are played by the browser's media element only; with
+/// `nosniff` and the sandbox policy a file labelled `video/mp4` that is
+/// really HTML is never parsed as a page.
 pub fn inline_type(mime: &str) -> bool {
     matches!(
         mime,
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "video/mp4" | "video/webm"
     )
 }
 
@@ -266,6 +268,8 @@ mod tests {
         );
         assert_eq!(clean_mime(None), "application/octet-stream");
         assert!(!inline_type("image/svg+xml"));
+        assert!(inline_type("video/mp4") && inline_type("video/webm"));
+        assert!(!inline_type("video/quicktime") && !inline_type("video/x-msvideo"));
         assert_eq!(
             disposition(false, "보고서 \"최종\".pdf"),
             "attachment; filename=\"___ ____.pdf\"; filename*=UTF-8''%EB%B3%B4%EA%B3%A0%EC%84%9C%20%22%EC%B5%9C%EC%A2%85%22.pdf"
