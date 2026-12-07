@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""The web client in a real browser (Chromium) against a real server.
+
+usage: browser-test.py PATH-TO-TEBEKTALK WORKDIR
+
+Needs playwright with chromium installed. Two people (two browser contexts)
+use the client at once; the server is restarted in the middle to check that
+the client reconnects and catches up.
+"""
+import json, os, shutil, subprocess, sys, time, urllib.request
+
+from playwright.sync_api import expect, sync_playwright
+
+binary, work = sys.argv[1], sys.argv[2]
+PORT = 18384
+BASE = f"http://127.0.0.1:{PORT}"
+shutil.rmtree(work, ignore_errors=True)
+os.makedirs(work)
+results = []
+
+
+def check(name, cond):
+    results.append(bool(cond))
+    print(("ok   " if cond else "FAIL ") + name, flush=True)
+
+
+def run(args, stdin=None):
+    r = subprocess.run([binary, *args, "--data", work], input=stdin, text=True, capture_output=True)
+    assert r.returncode == 0, (args, r.stderr)
+
+
+def serve():
+    p = subprocess.Popen([binary, "serve", "--data", work, "--listen", f"127.0.0.1:{PORT}"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(100):
+        try:
+            urllib.request.urlopen(BASE + "/", timeout=1)
+            return p
+        except OSError:
+            time.sleep(0.05)
+    raise SystemExit("server did not start")
+
+
+def call(method, path, body=None, token=None):
+    req = urllib.request.Request(BASE + path, method=method,
+                                 data=json.dumps(body).encode() if body is not None else None)
+    req.add_header("content-type", "application/json")
+    if token:
+        req.add_header("authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return json.loads(r.read() or b"{}")
+
+
+run(["user", "add", "ana", "--display-name", "Ana Kim"], "password-123\n")
+run(["user", "add", "ben", "--display-name", "Ben Lee"], "password-123\n")
+server = serve()
+
+T = 8000  # ms
+
+
+def sign_in(page, name, password="password-123"):
+    page.goto(BASE + "/")
+    page.fill("#login-name", name)
+    page.fill("#login-password", password)
+    page.click("#login-form button[type=submit]")
+
+
+try:
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        a = browser.new_context().new_page()
+        b = browser.new_context().new_page()
+        errors = []
+        for p in (a, b):
+            p.on("pageerror", lambda e: errors.append(str(e)))
+            p.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+
+        sign_in(a, "ana", "wrong-password")
+        expect(a.locator("#login-error")).to_have_text("wrong name or password", timeout=T)
+        check("wrong password shows an error", True)
+
+        sign_in(a, "ana")
+        expect(a.locator("#me")).to_have_text("Ana Kim", timeout=T)
+        sign_in(b, "ben")
+        expect(b.locator("#me")).to_have_text("Ben Lee", timeout=T)
+        check("both sign in", True)
+
+        # ana creates a channel; ben sees it appear live under "Other channels"
+        a.click("#new-channel-toggle")
+        a.fill("#new-channel-name", "general")
+        a.click("#new-channel button[type=submit]")
+        expect(a.locator("#channel-title")).to_have_text("# general", timeout=T)
+        b_link = b.locator("#browse a", has_text="# general")
+        expect(b_link).to_be_visible(timeout=T)
+        check("new public channel shows up for others without reload", True)
+
+        b_link.click()
+        expect(b.locator("#join")).to_be_visible(timeout=T)
+        b.click("#join")
+        expect(b.locator("#composer")).to_be_visible(timeout=T)
+        expect(b.locator("#channels a", has_text="# general")).to_be_visible(timeout=T)
+        expect(a.locator("#channel-members")).to_have_text("2 members", timeout=T)
+        check("join; member count updates for the other person", True)
+
+        # live message, Korean text, Enter to send
+        a.fill("#compose", "안녕하세요, 서버가 잘 됩니다")
+        a.press("#compose", "Enter")
+        expect(b.locator("#messages .body", has_text="안녕하세요, 서버가 잘 됩니다")).to_be_visible(timeout=T)
+        expect(a.locator("#messages li.pending")).to_have_count(0, timeout=T)
+        check("message arrives live on the other side (Korean, Enter)", True)
+
+        # Shift+Enter is a newline, not send
+        a.fill("#compose", "line one")
+        a.press("#compose", "Shift+Enter")
+        a.type("#compose", "line two")
+        check("Shift+Enter does not send", a.locator("#compose").input_value() == "line one\nline two")
+        a.press("#compose", "Enter")
+        expect(b.locator("#messages .body", has_text="line two")).to_have_text("line one\nline two", timeout=T)
+
+        # message text is never interpreted as HTML
+        evil = '<img src=x onerror="document.title=\'pwned\'"><b>bold</b>'
+        a.fill("#compose", evil)
+        a.press("#compose", "Enter")
+        expect(b.locator("#messages .body", has_text="onerror")).to_have_text(evil, timeout=T)
+        check("markup in a message is shown as text", b.locator("#messages img, #messages b").count() == 0
+              and b.title() != "pwned")
+
+        # DM: ana opens one with ben; it appears in ben's list
+        a.select_option("#new-dm-user", label="Ben Lee")
+        a.click("#new-dm button[type=submit]")
+        expect(a.locator("#channel-title")).to_have_text("Ben Lee", timeout=T)
+        a.fill("#compose", "just between us")
+        a.press("#compose", "Enter")
+        dm_link = b.locator("#dms a", has_text="Ana Kim")
+        expect(dm_link).to_be_visible(timeout=T)
+        expect(dm_link).to_have_class("unread", timeout=T)
+        check("DM appears for the other person, marked unread", True)
+        dm_link.click()
+        expect(b.locator("#messages .body", has_text="just between us")).to_be_visible(timeout=T)
+        expect(dm_link).not_to_have_class("unread", timeout=T)
+        check("opening clears unread", True)
+
+        # restart the server; a message posted meanwhile reaches ben after reconnect
+        token = call("POST", "/api/login", {"name": "ana", "password": "password-123"})["token"]
+        dm_id = int(dm_link.get_attribute("data-channel"))
+        server.terminate()
+        server.wait()
+        expect(b.locator("#conn")).to_have_text("Reconnecting…", timeout=T)
+        server = serve()
+        call("POST", "/api/messages", {"channel_id": dm_id, "body": "sent while you were away"}, token)
+        expect(b.locator("#messages .body", has_text="sent while you were away")).to_be_visible(timeout=40000)
+        expect(b.locator("#conn")).to_have_text("", timeout=T)
+        check("client reconnects after a server restart and catches up", True)
+        check("no duplicate after reconnect",
+              b.locator("#messages .body", has_text="just between us").count() == 1)
+
+        # history: more than one page, "Load older"
+        general = int(a.locator("#channels a", has_text="# general").get_attribute("data-channel"))
+        for i in range(60):
+            call("POST", "/api/messages", {"channel_id": general, "body": f"bulk {i:02}"}, token)
+        b2 = browser.new_context().new_page()
+        sign_in(b2, "ben")
+        b2.locator("#channels a", has_text="# general").click()
+        expect(b2.locator("#messages .body", has_text="bulk 59")).to_be_visible(timeout=T)
+        expect(b2.locator("#older")).to_be_visible(timeout=T)
+        check("first page excludes the oldest", b2.locator("#messages .body", has_text="안녕하세요").count() == 0)
+        b2.click("#older")
+        expect(b2.locator("#messages .body", has_text="안녕하세요")).to_be_visible(timeout=T)
+        expect(b2.locator("#older")).to_be_hidden(timeout=T)
+        bodies = b2.locator("#messages .body").all_inner_texts()
+        check("history is in order without gaps", bodies.index("bulk 00") < bodies.index("bulk 59")
+              and len([x for x in bodies if x.startswith("bulk")]) == 60)
+
+        # sign out ends the session for the stream too
+        b.click("#logout")
+        expect(b.locator("#login")).to_be_visible(timeout=T)
+        check("sign out returns to the sign-in form", True)
+
+        check("no script errors: " + "; ".join(errors[:3]),
+              not [e for e in errors if "401" not in e and "Failed to load resource" not in e and "WebSocket" not in e])
+        browser.close()
+finally:
+    server.terminate()
+
+print(f"{sum(results)}/{len(results)} passed")
+sys.exit(0 if all(results) else 1)

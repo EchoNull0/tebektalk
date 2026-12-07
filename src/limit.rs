@@ -1,0 +1,114 @@
+//! Failed sign-in limits, per client address and per account name.
+//!
+//! The address limit is the tight one (password guessing from one place).
+//! The name limit is looser: it slows guessing spread across many addresses,
+//! but stays high enough that a stranger cannot easily lock someone out.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+pub const WINDOW: Duration = Duration::from_secs(15 * 60);
+pub const IP_FAILURES: u32 = 10;
+pub const NAME_FAILURES: u32 = 30;
+const MAX_ENTRIES: usize = 100_000;
+
+#[derive(Default)]
+pub struct Limiter {
+    entries: Mutex<HashMap<String, (u32, Instant)>>,
+}
+
+/// IPv6 clients usually control a whole /64, so it counts as one address.
+pub fn ip_key(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+        },
+    }
+}
+
+fn limit_for(key: &str) -> u32 {
+    if key.starts_with("ip:") {
+        IP_FAILURES
+    } else {
+        NAME_FAILURES
+    }
+}
+
+impl Limiter {
+    /// Seconds to wait if any key is over its limit.
+    pub fn blocked(&self, keys: &[String]) -> Option<u64> {
+        let now = Instant::now();
+        let m = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        keys.iter()
+            .filter_map(|k| {
+                let (n, start) = m.get(k)?;
+                let left = WINDOW.checked_sub(now.duration_since(*start))?;
+                (*n >= limit_for(k)).then(|| left.as_secs().max(1))
+            })
+            .max()
+    }
+
+    pub fn failed(&self, keys: &[String]) {
+        let now = Instant::now();
+        let mut m = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        if m.len() >= MAX_ENTRIES {
+            m.retain(|_, (_, start)| now.duration_since(*start) < WINDOW);
+        }
+        for k in keys {
+            let e = m.entry(k.clone()).or_insert((0, now));
+            if now.duration_since(e.1) >= WINDOW {
+                *e = (0, now);
+            }
+            e.0 += 1;
+        }
+    }
+
+    /// A correct password clears the account's count (not the address's:
+    /// an attacker with one real account must not reset their guessing budget).
+    pub fn succeeded(&self, key: &str) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_limit_then_block() {
+        let l = Limiter::default();
+        let keys = ["ip:1.2.3.4".to_string(), "name:ana".to_string()];
+        for _ in 0..IP_FAILURES {
+            assert!(l.blocked(&keys).is_none());
+            l.failed(&keys);
+        }
+        assert!(l.blocked(&keys).is_some());
+        // another address, same name: not yet at the name limit
+        assert!(
+            l.blocked(&["ip:5.6.7.8".into(), "name:ana".into()])
+                .is_none()
+        );
+        // success clears the name, not the address
+        l.succeeded("name:ana");
+        assert!(l.blocked(&keys).is_some());
+    }
+
+    #[test]
+    fn ipv6_counts_per_64() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:bbbb::9".parse().unwrap();
+        assert_eq!(ip_key(a), ip_key(b));
+        let m: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+        assert_eq!(ip_key(m), "10.0.0.1");
+    }
+}

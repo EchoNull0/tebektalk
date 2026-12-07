@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tebektalk</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<main id="login" hidden>
+  <form id="login-form">
+    <h1>Tebektalk</h1>
+    <label>Name <input id="login-name" name="name" autocomplete="username" required></label>
+    <label>Password <input id="login-password" name="password" type="password" autocomplete="current-password" required></label>
+    <button type="submit">Sign in</button>
+    <p id="login-error" class="error" role="alert"></p>
+  </form>
+</main>
+<div id="app" hidden>
+  <nav id="sidebar">
+    <header>
+      <span id="me"></span>
+      <button id="logout" type="button" class="link">Sign out</button>
+    </header>
+    <p id="conn" class="conn" role="status"></p>
+    <h2>Channels <button id="new-channel-toggle" type="button" class="link" aria-label="New channel">+</button></h2>
+    <form id="new-channel" hidden>
+      <input id="new-channel-name" placeholder="name" required maxlength="64">
+      <label class="inline"><input id="new-channel-private" type="checkbox"> private</label>
+      <button type="submit">Create</button>
+      <p id="new-channel-error" class="error" role="alert"></p>
+    </form>
+    <ul id="channels"></ul>
+    <h2>Direct messages</h2>
+    <form id="new-dm">
+      <select id="new-dm-user" aria-label="Person"></select>
+      <button type="submit">Open</button>
+    </form>
+    <ul id="dms"></ul>
+    <h2>Other channels</h2>
+    <ul id="browse"></ul>
+  </nav>
+  <section id="channel">
+    <header><h1 id="channel-title"></h1><span id="channel-members"></span></header>
+    <div id="scroller">
+      <button id="older" type="button" class="link" hidden>Load older messages</button>
+      <ol id="messages"></ol>
+    </div>
+    <form id="composer" hidden>
+      <textarea id="compose" rows="2" placeholder="Message" aria-label="Message"></textarea>
+      <button type="submit">Send</button>
+    </form>
+    <div id="join-bar" hidden><button id="join" type="button">Join this channel</button></div>
+  </section>
+</div>
+</body>
+</html>

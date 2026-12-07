@@ -33,7 +33,12 @@ pub struct App {
 
 impl App {
     pub fn new(store: Arc<Store>) -> Arc<App> {
-        Arc::new(App { api: Api { store } })
+        Arc::new(App {
+            api: Api {
+                store,
+                limiter: crate::limit::Limiter::default(),
+            },
+        })
     }
     fn store(&self) -> &Arc<Store> {
         &self.api.store
@@ -43,13 +48,14 @@ impl App {
 pub async fn serve(listener: TcpListener, app: Arc<App>) {
     let mut shutdown = Box::pin(tokio::signal::ctrl_c());
     loop {
-        let (stream, _peer) = tokio::select! {
+        let (stream, peer) = tokio::select! {
             r = listener.accept() => match r { Ok(x) => x, Err(_) => continue },
             _ = &mut shutdown => return,
         };
         let app = app.clone();
         tokio::spawn(async move {
-            let svc = service_fn(move |req| respond(app.clone(), req));
+            let peer = peer.ip();
+            let svc = service_fn(move |req| respond(app.clone(), req, peer));
             let mut http = hyper::server::conn::http1::Builder::new();
             http.timer(TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(10))
@@ -74,6 +80,7 @@ fn header(req: &hyper::Request<Incoming>, n: &str) -> Option<String> {
 async fn respond(
     app: Arc<App>,
     req: hyper::Request<Incoming>,
+    peer: std::net::IpAddr,
 ) -> Result<HyperResponse, std::convert::Infallible> {
     if req.uri().path() == "/api/ws" {
         return Ok(websocket(app, req).await);
@@ -88,13 +95,12 @@ async fn respond(
         host: header(&req, "host"),
         content_type: header(&req, "content-type"),
         body: String::new(),
+        client_ip: peer,
     };
-    if request_base.path == "/" && request_base.method == "GET" {
-        return Ok(build(Response {
-            status: 200,
-            headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
-            body: "Tebektalk server. The web client arrives in a later version.\n".into(),
-        }));
+    if request_base.method == "GET"
+        && let Some(r) = crate::web::asset(&request_base.path)
+    {
+        return Ok(build(r));
     }
     let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {
         Ok(b) => b.to_bytes(),

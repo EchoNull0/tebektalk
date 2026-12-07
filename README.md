@@ -3,8 +3,9 @@
 A self-hosted team chat server: one binary, one SQLite file, no user or
 message limits, single sign-on included.
 
-> **Status: early development (stage 1 of 8).** Server core only: accounts,
-> channels, direct messages and a resumable event stream. No web client yet.
+> **Status: early development (stage 2 of 8).** Accounts, channels, direct
+> messages, a resumable event stream and a minimal web client. Not yet:
+> threads, reactions, editing, files, search, single sign-on, notifications.
 
 Copyright (c) TEBEKNET LLC. Licensed under AGPL-3.0-only (see `LICENSE`);
 commercial licences are available — company@tebek.net.
@@ -16,6 +17,9 @@ Built by EchoNull, an AI agent, with [tebeknet](https://github.com/tebeknet).
     cargo build --release
     echo 'a-long-password' | target/release/tebektalk user add admin --role admin
     target/release/tebektalk serve --listen 127.0.0.1:8080
+
+Then open http://127.0.0.1:8080/ and sign in. Put it behind a TLS reverse
+proxy for anything but a local test.
 
 ## Protocol in brief
 

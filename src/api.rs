@@ -17,6 +17,7 @@ pub struct Request {
     pub host: Option<String>,
     pub content_type: Option<String>,
     pub body: String,
+    pub client_ip: std::net::IpAddr,
 }
 
 pub struct Response {
@@ -86,6 +87,7 @@ pub fn same_origin(origin: Option<&str>, host: Option<&str>) -> bool {
 
 pub struct Api {
     pub store: Arc<Store>,
+    pub limiter: crate::limit::Limiter,
 }
 
 impl Api {
@@ -95,6 +97,9 @@ impl Api {
     }
 
     pub fn handle(&self, req: &Request) -> Response {
+        if !req.path.starts_with("/api/") {
+            return Response::error(404, "not found");
+        }
         if req.method != "GET" && req.method != "HEAD" {
             if !same_origin(req.origin.as_deref(), req.host.as_deref()) {
                 return Response::error(403, "cross-origin request refused");
@@ -205,14 +210,25 @@ impl Api {
         };
         let name = body["name"].as_str().unwrap_or("");
         let password = body["password"].as_str().unwrap_or("");
+        let keys = [
+            format!("ip:{}", crate::limit::ip_key(req.client_ip)),
+            format!("name:{name}"),
+        ];
+        if let Some(wait) = self.limiter.blocked(&keys) {
+            let mut r = Response::error(429, "too many failed sign-ins, try again later");
+            r.headers.push(("retry-after".into(), wait.to_string()));
+            return r;
+        }
         let found = match self.store.user_for_login(name) {
             Ok(f) => f,
             Err(e) => return from_err(e),
         };
         let ok = auth::verify_password(password, found.as_ref().map(|(_, h)| h.as_str()));
         let Some((user, _)) = found.filter(|_| ok) else {
+            self.limiter.failed(&keys);
             return Response::error(401, "wrong name or password");
         };
+        self.limiter.succeeded(&keys[1]);
         let token = match self.store.create_session(user.id) {
             Ok(t) => t,
             Err(e) => return from_err(e),

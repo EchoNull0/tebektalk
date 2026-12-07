@@ -720,3 +720,48 @@ async fn many_writers_one_total_order() {
         assert_eq!(mine, want.iter().collect::<Vec<_>>());
     }
 }
+
+#[tokio::test]
+async fn repeated_wrong_passwords_are_slowed_down() {
+    let s = start().await;
+    add_user(&s.store, "ana", Role::Member);
+    let bad = json!({"name": "ana", "password": "wrong-wrong"});
+    for _ in 0..tebektalk::limit::IP_FAILURES {
+        let (st, _, _) = http(&s.addr, "POST", "/api/login", None, Some(&bad), &[]).await;
+        assert_eq!(st, 401);
+    }
+    let (st, _, head) = http(&s.addr, "POST", "/api/login", None, Some(&bad), &[]).await;
+    assert_eq!(st, 429);
+    assert!(head.to_ascii_lowercase().contains("retry-after:"));
+    // Even the right password waits: the limit is checked before verifying.
+    let good = json!({"name": "ana", "password": "password-123"});
+    let (st, _, _) = http(&s.addr, "POST", "/api/login", None, Some(&good), &[]).await;
+    assert_eq!(st, 429);
+}
+
+#[tokio::test]
+async fn web_client_is_served_with_a_strict_policy() {
+    let s = start().await;
+    let mut st = TcpStream::connect(&s.addr).await.unwrap();
+    st.write_all(
+        format!(
+            "GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            s.addr
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut out = String::new();
+    st.read_to_string(&mut out).await.unwrap();
+    let lower = out.to_ascii_lowercase();
+    assert!(lower.starts_with("http/1.1 200"));
+    assert!(lower.contains("content-security-policy: default-src 'self'; script-src 'self';"));
+    assert!(lower.contains("frame-ancestors 'none'"));
+    assert!(out.contains("<script src=\"/app.js\""));
+    assert!(!out.contains("<script>"), "no inline scripts");
+    let (code, _, _) = http(&s.addr, "GET", "/app.js", None, None, &[]).await;
+    assert_eq!(code, 200);
+    let (code, _, _) = http(&s.addr, "GET", "/nope.js", None, None, &[]).await;
+    assert_eq!(code, 404);
+}
