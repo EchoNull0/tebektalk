@@ -63,9 +63,18 @@ os.makedirs(work)
 results = []
 
 
+def annotate(text):
+    """A CI annotation: readable through the API even where logs are not."""
+    if os.environ.get("GITHUB_ACTIONS"):
+        enc = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::error::{enc[:4000]}", flush=True)
+
+
 def check(name, cond):
     results.append(bool(cond))
     print(("ok   " if cond else "FAIL ") + name, flush=True)
+    if not cond:
+        annotate("FAIL " + name)
 
 
 def run(args, stdin=None):
@@ -509,6 +518,12 @@ try:
         check("no script errors: " + "; ".join(errors[:3]),
               not [e for e in errors if "401" not in e and "400" not in e and "Failed to load resource" not in e and "WebSocket" not in e])
         browser.close()
+except Exception as e:
+    import traceback
+    annotate(f"after {len(results)} checks (last ok: {sum(results)}): " + traceback.format_exc()[-3000:])
+    if "errors" in globals() and errors:
+        annotate("page errors: " + " | ".join(errors[-10:]))
+    raise
 finally:
     server.terminate()
 
