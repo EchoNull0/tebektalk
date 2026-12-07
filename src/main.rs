@@ -6,7 +6,8 @@ use tebektalk::store::{Role, Store};
 const USAGE: &str = "usage:
   tebektalk serve [--data DIR] [--listen ADDR] [--max-upload-mb N]
                   [--stun UDP-ADDR] [--ice-servers JSON]
-                  [--inquiries STAFF-CHANNEL [--inquiry-scenario FILE] [--widget-origins ORIGINS]]
+                  [--inquiry-email TO --inquiry-from FROM [--inquiry-scenario FILE]
+                   [--widget-origins ORIGINS]]   (SMTP server in TEBEKTALK_SMTP)
   tebektalk bot add NAME [--display-name TEXT] [--data DIR]
       (prints a token for the bot to use as Authorization: Bearer)
   tebektalk user add NAME [--role admin|member|guest] [--display-name TEXT] [--data DIR]
@@ -47,22 +48,40 @@ fn open_store(args: &[String]) -> Arc<Store> {
     Arc::new(store)
 }
 
-/// Website inquiries: `--inquiries STAFF-CHANNEL` turns them on (everyone in
-/// that channel joins each inquiry), `--inquiry-scenario FILE` replaces the
-/// built-in bot scenario, `--widget-origins "https://a.example …"` lists the
-/// sites that may embed the widget.
-fn setup_inquiries(
-    args: &[String],
-    store: &Arc<Store>,
-    app: &tebektalk::server::App,
-) -> Option<(tebektalk::store::User, Arc<tebektalk::bot::Scenario>)> {
-    let staff = opt(args, "--inquiries")?;
+/// Website inquiries: `--inquiry-email TO` turns them on (mailed to TO,
+/// from `--inquiry-from ADDR`, through the SMTP server in the environment
+/// variable TEBEKTALK_SMTP, e.g. `smtps://user:password@mail.example.com`;
+/// kept out of the command line, which other users of the machine can see).
+/// `--inquiry-scenario FILE` replaces the built-in guide, and
+/// `--widget-origins "https://www.example.com …"` lists the sites that may
+/// embed the widget.
+type Mailer = (
+    tebektalk::mail::SmtpUrl,
+    String,
+    String,
+    Arc<tokio::sync::Notify>,
+);
+
+fn setup_inquiries(args: &[String], app: &tebektalk::server::App) -> Option<Mailer> {
+    let to = opt(args, "--inquiry-email")?;
+    let from = opt(args, "--inquiry-from")
+        .unwrap_or_else(|| die("--inquiry-from ADDRESS is needed with --inquiry-email"));
+    for a in [&to, &from] {
+        if !tebektalk::inquiry::is_email(a) {
+            die(&format!("{a}: not an e-mail address"));
+        }
+    }
+    let smtp = std::env::var("TEBEKTALK_SMTP").unwrap_or_else(|_| {
+        die("set TEBEKTALK_SMTP (e.g. smtps://user:password@mail.example.com) for --inquiry-email")
+    });
+    let smtp = tebektalk::mail::SmtpUrl::parse(&smtp)
+        .unwrap_or_else(|e| die(&format!("TEBEKTALK_SMTP: {e}")));
     let scenario = match opt(args, "--inquiry-scenario") {
         Some(f) => {
             let text = std::fs::read_to_string(&f).unwrap_or_else(|e| die(&format!("{f}: {e}")));
-            tebektalk::bot::Scenario::parse(&text).unwrap_or_else(|e| die(&format!("{f}: {e}")))
+            tebektalk::inquiry::Scenario::parse(&text).unwrap_or_else(|e| die(&format!("{f}: {e}")))
         }
-        None => tebektalk::bot::Scenario::default_korean(),
+        None => tebektalk::inquiry::Scenario::default_korean(),
     };
     let origins: Vec<String> = opt(args, "--widget-origins")
         .unwrap_or_default()
@@ -74,15 +93,13 @@ fn setup_inquiries(
             o.trim_end_matches('/').to_string()
         })
         .collect();
-    let bot = tebektalk::bot::bot_user(store).unwrap_or_else(|e| die(&format!("inquiry bot: {e}")));
-    let scenario = Arc::new(scenario);
+    let wake = Arc::new(tokio::sync::Notify::new());
     let _ = app.api.inquiry.set(tebektalk::api::Inquiry {
-        staff_channel: staff,
-        bot_id: Some(bot.id),
-        scenario: scenario.clone(),
+        scenario: Arc::new(scenario),
         widget_origins: origins,
+        wake: wake.clone(),
     });
-    Some((bot, scenario))
+    Some((smtp, from, to, wake))
 }
 
 /// Peer-to-peer file settings: `--ice-servers JSON` (RTCIceServer list, e.g.
@@ -117,7 +134,7 @@ fn main() {
             store.set_rtc(rtc);
             let listen = opt(&args, "--listen").unwrap_or_else(|| "127.0.0.1:8080".into());
             let app = tebektalk::server::App::new(store.clone());
-            let bot = setup_inquiries(&args, &store, &app);
+            let mailer = setup_inquiries(&args, &app);
             let rt = tokio::runtime::Runtime::new().unwrap_or_else(|e| die(&e.to_string()));
             rt.block_on(async {
                 let listener = tokio::net::TcpListener::bind(&listen)
@@ -131,8 +148,14 @@ fn main() {
                     eprintln!("STUN on udp {addr}");
                     tokio::spawn(tebektalk::stun::serve(sock));
                 }
-                if let Some((bot, scenario)) = bot {
-                    tokio::spawn(tebektalk::bot::run(store.clone(), bot, scenario));
+                if let Some((smtp, from, to, wake)) = mailer {
+                    tokio::spawn(tebektalk::mail::run_inquiries(
+                        store.clone(),
+                        smtp,
+                        from,
+                        to,
+                        wake,
+                    ));
                 }
                 tebektalk::server::serve(listener, app).await;
             });

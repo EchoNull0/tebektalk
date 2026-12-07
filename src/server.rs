@@ -326,15 +326,10 @@ async fn websocket(app: Arc<App>, mut req: hyper::Request<Incoming>) -> HyperRes
     ) {
         return build(Response::error(403, "cross-origin request refused"));
     }
-    // The website widget runs in a third-party frame, where cookies may be
-    // blocked and a WebSocket cannot carry an Authorization header: it gives
-    // its token in the query instead.
-    let query_token = query_param(req.uri().query().unwrap_or(""), "access_token");
     let Some(token) = session_token(
         header(&req, "authorization").as_deref(),
         header(&req, "cookie").as_deref(),
-    )
-    .or(query_token) else {
+    ) else {
         return build(Response::error(401, "sign in first"));
     };
     let store = app.store().clone();

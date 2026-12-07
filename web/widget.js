@@ -1,154 +1,129 @@
-// Inquiry window shown inside the website frame. The visitor has no account:
-// the server gives a token, kept in this frame's storage so the
-// conversation continues when the window is opened again.
+// Inquiry guide in the website frame. It answers from the guide's fixed
+// texts and collects an inquiry, which the server mails to the company.
+// No account, no live staff; nothing is kept here after sending.
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const KEY = "tebektalk-visitor-token";
-const W = { token: null, me: null, channel: null, users: new Map(), list: [], seq: 0, ws: null, retry: 0, gen: 0 };
+let SC = null;          // the guide (scenario) from the server
+let mode = "menu";      // "menu" | "field" | "confirm" | "sending" | "done"
+let step = 0;           // index of the field being asked
+let form = {};
 
-async function api(method, path, body) {
-  const headers = {};
-  if (W.token) headers.authorization = `Bearer ${W.token}`;
-  if (body !== undefined) headers["content-type"] = "application/json";
-  const r = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), credentials: "omit" });
-  let data = {};
-  try { data = await r.json(); } catch (_) { /* empty */ }
-  if (!r.ok) { const e = new Error(data.error || r.statusText); e.status = r.status; throw e; }
-  return data;
-}
-
-function storeToken(t) {
-  W.token = t;
-  try { if (t) localStorage.setItem(KEY, t); else localStorage.removeItem(KEY); } catch (_) { /* storage blocked: lasts this visit */ }
-}
-
-async function init() {
-  const cfg = await api("GET", "/api/widget/config").catch(() => ({ enabled: false }));
-  if (!cfg.enabled) { $("closed").hidden = false; return; }
-  $("title").textContent = cfg.title;
-  document.title = cfg.title;
-  $("notice").textContent = cfg.notice || "";
-  try { W.token = localStorage.getItem(KEY); } catch (_) { W.token = null; }
-  if (W.token && await load()) return;
-  storeToken(null);
-  $("intro").hidden = false;
-  $("name").focus();
-}
-
-$("start").addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  $("start-error").textContent = "";
-  try {
-    const r = await api("POST", "/api/visitor/start", { name: $("name").value });
-    storeToken(r.token);
-    $("intro").hidden = true;
-    await load();
-  } catch (e) {
-    $("start-error").textContent = e.message;
-  }
-});
-
-async function load() {
-  W.gen++;
-  if (W.ws) { W.ws.onclose = null; W.ws.close(); W.ws = null; }
-  let st;
-  try { st = await api("GET", "/api/state"); } catch (e) { return false; }
-  W.me = st.me.id;
-  W.seq = st.seq;
-  W.users = new Map(st.users.map((u) => [u.id, u]));
-  const ch = st.channels.find((c) => c.member);
-  if (!ch) return false;
-  W.channel = ch.id;
-  const res = await api("GET", `/api/channels/${ch.id}/messages?limit=100`);
-  W.list = res.messages.reverse();
-  $("chat").hidden = false;
-  render(true);
-  connect();
-  $("compose").focus();
-  return true;
-}
-
-function connect() {
-  const gen = W.gen;
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}/api/ws?since=${W.seq}&access_token=${encodeURIComponent(W.token)}`);
-  W.ws = ws;
-  ws.onopen = () => { W.retry = 0; $("conn").textContent = ""; };
-  ws.onmessage = (m) => {
-    if (gen !== W.gen) return;
-    let ev;
-    try { ev = JSON.parse(m.data); } catch (_) { return; }
-    if (ev.type === "resync") { load(); return; }
-    if (ev.type === "signed_out") { storeToken(null); location.reload(); return; }
-    if (ev.type !== "event" || ev.seq <= W.seq) return;
-    W.seq = ev.seq;
-    const d = ev.data;
-    if (ev.kind === "user_created") W.users.set(d.id, d);
-    if ((ev.kind === "message_posted" || ev.kind === "message_updated") && d.channel_id === W.channel && !d.thread_root) {
-      const i = W.list.findIndex((x) => x.id === d.id);
-      if (i >= 0) W.list[i] = d; else W.list.push(d);
-      render(false);
-    }
-    if (ev.kind === "member_joined" && !W.users.has(d.user_id)) {
-      api("GET", "/api/state").then((st) => { for (const u of st.users) W.users.set(u.id, u); render(false); }).catch(() => {});
-    }
-  };
-  ws.onclose = () => {
-    if (gen !== W.gen) return;
-    const delay = Math.min(30000, 1000 * 2 ** W.retry) * (0.5 + Math.random() / 2);
-    W.retry = Math.min(W.retry + 1, 5);
-    $("conn").textContent = "다시 연결하는 중…";
-    setTimeout(() => { if (gen === W.gen) connect(); }, delay);
-  };
-}
-
-function item(m, cls) {
+function say(text, cls) {
   const li = document.createElement("li");
   if (cls) li.className = cls;
-  const who = document.createElement("span");
-  who.className = "who";
-  who.textContent = W.users.get(m.user_id)?.display_name || "";
-  const body = document.createElement("span");
-  body.textContent = m.deleted ? "삭제된 메시지입니다." : m.body;
-  li.append(who, body);
-  return li;
+  li.textContent = text;
+  $("messages").append(li);
+  $("messages").scrollTop = $("messages").scrollHeight;
 }
 
-function render(toBottom) {
-  const box = $("messages");
-  const near = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
-  const pending = [...box.querySelectorAll("li.pending")];
-  box.replaceChildren(...W.list.map((m) => item(m, m.user_id === W.me ? "mine" : "")), ...pending);
-  if (toBottom || near) box.scrollTop = box.scrollHeight;
+function choices(list) {
+  $("choices").replaceChildren(...list.map(([label, act]) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    b.addEventListener("click", () => { say(label, "mine"); act(); });
+    return b;
+  }));
 }
 
-function nonce() {
-  return crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2);
+function menu() {
+  mode = "menu";
+  choices(SC.options.map((o) => [o.label, () => pick(o)]));
 }
 
-async function send(body, n, li) {
-  try {
-    const m = await api("POST", "/api/messages", { channel_id: W.channel, body, nonce: n });
-    li.remove();
-    if (!W.list.some((x) => x.id === m.id)) W.list.push(m);
-    render(true);
-  } catch (e) {
-    li.className = "mine failed";
-    li.title = e.message;
-    li.addEventListener("click", () => { li.className = "mine pending"; send(body, n, li); }, { once: true });
+function pick(o) {
+  if (o.action === "inquiry") return startInquiry();
+  say(o.reply);
+  menu();
+}
+
+function startInquiry() {
+  mode = "field";
+  step = 0;
+  form = {};
+  ask();
+}
+
+function ask() {
+  const f = SC.fields[step];
+  say(f.ask + (f.required ? "" : " (건너뛰려면 '없음')"));
+  choices(f.required ? [["처음으로", menu]] : [["없음", () => answer("")], ["처음으로", menu]]);
+  $("compose").focus();
+}
+
+function isEmail(s) { return /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[^\s@<>()[\]\\,;:"]+$/.test(s); }
+function isPhone(s) { return /^[0-9 +\-().]+$/.test(s) && (s.match(/[0-9]/g) || []).length >= 8 && (s.match(/[0-9]/g) || []).length <= 15; }
+
+function answer(text) {
+  const f = SC.fields[step];
+  const v = text.trim() === "없음" && !f.required ? "" : text.trim();
+  const max = f.max || 500;
+  if (f.required && !v) { say("꼭 필요한 항목이에요. 다시 적어 주세요."); return; }
+  if ([...v].length > max) { say(`${max}자 이내로 적어 주세요.`); return; }
+  if (v && f.kind === "contact" && !isEmail(v) && !isPhone(v)) {
+    say("이메일 주소나 전화번호 형식으로 적어 주세요. (예: name@company.com, 010-1234-5678)");
+    return;
   }
+  if (v) form[f.key] = v;
+  step++;
+  if (step < SC.fields.length) { ask(); return; }
+  confirmForm();
+}
+
+function confirmForm() {
+  mode = "confirm";
+  const lines = SC.fields.filter((f) => form[f.key]).map((f) => `${f.label || f.key}: ${form[f.key]}`);
+  say("이 내용으로 보낼까요?\n\n" + lines.join("\n"));
+  choices([["보내기", submit], ["다시 쓰기", startInquiry], ["취소", () => { say("취소했습니다."); menu(); }]]);
+}
+
+async function submit() {
+  mode = "sending";
+  choices([]);
+  try {
+    const r = await fetch("/api/inquiry", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ fields: form }),
+      credentials: "omit",
+    });
+    if (!r.ok) {
+      let msg = r.statusText;
+      try { msg = (await r.json()).error || msg; } catch (_) { /* empty */ }
+      throw new Error(msg);
+    }
+    mode = "done";
+    form = {};
+    say(SC.done);
+    choices([["처음으로", menu]]);
+  } catch (e) {
+    say(`보내지 못했습니다: ${e.message}`, "error");
+    choices([["다시 보내기", submit], ["처음으로", menu]]);
+    mode = "confirm";
+  }
+}
+
+// Typed text: an answer while filling the form; otherwise matched against
+// the menu like the guide's keys.
+function typed(text) {
+  if (mode === "field") return answer(text);
+  if (mode === "confirm" || mode === "sending") return;
+  const t = text.trim().toLowerCase();
+  const hit = SC.options.find((o) => o.keys.some((k) => {
+    const key = k.toLowerCase();
+    return t === key || ([...key].length >= 2 && t.includes(key));
+  }));
+  if (hit) pick(hit); else { say(SC.fallback); menu(); }
 }
 
 $("composer").addEventListener("submit", (ev) => {
   ev.preventDefault();
-  const body = $("compose").value;
-  if (!body.trim()) return;
+  const text = $("compose").value;
+  if (!text.trim()) return;
   $("compose").value = "";
-  const li = item({ user_id: W.me, body }, "mine pending");
-  $("messages").append(li);
-  $("messages").scrollTop = $("messages").scrollHeight;
-  send(body, nonce(), li);
+  say(text, "mine");
+  typed(text);
 });
 
 $("compose").addEventListener("keydown", (ev) => {
@@ -158,4 +133,18 @@ $("compose").addEventListener("keydown", (ev) => {
   }
 });
 
-init();
+(async () => {
+  let cfg = { enabled: false };
+  try { cfg = await (await fetch("/api/widget/config", { credentials: "omit" })).json(); } catch (_) { /* off */ }
+  if (!cfg.enabled) {
+    $("closed").hidden = false;
+    $("composer").hidden = true;
+    return;
+  }
+  SC = cfg.scenario;
+  $("title").textContent = SC.title;
+  document.title = SC.title;
+  if (SC.notice) say(SC.notice, "note");
+  say(SC.greeting);
+  menu();
+})();

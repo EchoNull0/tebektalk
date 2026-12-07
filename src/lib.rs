@@ -4,9 +4,10 @@
 
 pub mod api;
 pub mod auth;
-pub mod bot;
 pub mod files;
+pub mod inquiry;
 pub mod limit;
+pub mod mail;
 pub mod server;
 pub mod signal;
 pub mod store;

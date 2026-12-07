@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use tokio::sync::watch;
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 pub const MAX_BODY_CHARS: usize = 8000;
 pub const MAX_DM_MEMBERS: usize = 8;
 /// Distinct reactions on one message.
@@ -293,112 +293,56 @@ impl Store {
         .optional()?)
     }
 
-    // ---- inquiries (website visitors) ----
+    // ---- website inquiries, waiting to be mailed ----
 
-    /// A website visitor starts an inquiry: a guest account of their own and
-    /// a private channel with them, everyone in `staff_channel` and `bot`.
-    /// Returns the visitor's session token and the channel.
-    pub fn start_inquiry(
-        &self,
-        display_name: &str,
-        staff_channel: &str,
-        bot: Option<i64>,
-    ) -> Result<(String, Value)> {
-        let display: String = display_name
-            .trim()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(40)
-            .collect();
-        let display = if display.is_empty() {
-            "방문자".to_string()
-        } else {
-            display
-        };
-        let suffix: String = crate::util::random_bytes::<8>()
-            .iter()
-            .map(|b| (b'a' + b % 26) as char)
-            .collect();
-        let name = format!("visitor-{suffix}");
-        let mut c = self.lock();
-        let tx = c.transaction()?;
-        let staff: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM channels WHERE workspace_id = ?1 AND kind != 'dm' AND name = ?2",
-                params![WORKSPACE, staff_channel],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(staff) = staff else {
-            return Err(Error::Invalid("inquiries are not set up".to_string()));
-        };
-        tx.execute(
-            "INSERT INTO users (workspace_id, name, display_name, password_hash, role, created_at)
-             VALUES (?1, ?2, ?3, NULL, 'guest', ?4)",
-            params![WORKSPACE, name, display, now()],
-        )?;
-        let visitor = tx.last_insert_rowid();
-        let user = get_user(&tx, visitor)?;
-        emit(&tx, "user_created", None, None, true, &user.json())?;
-        tx.execute(
-            "INSERT INTO channels (workspace_id, kind, name, created_by, created_at)
-             VALUES (?1, 'private', ?2, ?3, ?4)",
-            params![WORKSPACE, format!("문의-{visitor}"), visitor, now()],
-        )?;
-        let ch = tx.last_insert_rowid();
-        let mut people: Vec<i64> = {
-            let mut st = tx.prepare("SELECT user_id FROM members WHERE channel_id = ?1")?;
-            st.query_map([staff], |r| r.get(0))?
-                .collect::<std::result::Result<_, _>>()?
-        };
-        people.push(visitor);
-        people.extend(bot);
-        people.sort_unstable();
-        people.dedup();
-        for p in &people {
-            add_member_row(&tx, ch, *p)?;
-        }
-        tx.execute(
-            "INSERT INTO inquiries (channel_id, visitor_id, created_at) VALUES (?1, ?2, ?3)",
-            params![ch, visitor, now()],
-        )?;
-        let chj = channel_json(&tx, ch)?;
-        let seq = emit(
-            &tx,
-            "channel_created",
-            Some(ch),
-            None,
-            false,
-            &json!({"channel": chj}),
-        )?;
-        let token = random_token();
-        let t = now();
-        tx.execute(
-            "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
-            params![token_hash(&token), visitor, t, t + SESSION_SECS],
-        )?;
-        self.committed(tx, Some(seq))?;
-        Ok((token, chj))
-    }
-
-    /// The visitor of an inquiry channel and whether a person has taken
-    /// over from the bot.
-    pub fn inquiry(&self, channel_id: i64) -> Result<Option<(i64, bool)>> {
+    /// Keeps an inquiry until it is mailed (then it is deleted).
+    pub fn queue_inquiry(&self, data: &Value) -> Result<i64> {
         let c = self.lock();
-        Ok(c.query_row(
-            "SELECT visitor_id, handed_off FROM inquiries WHERE channel_id = ?1",
-            [channel_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?)
+        c.execute(
+            "INSERT INTO inquiry_mail (data, created_at, attempts, next_try) VALUES (?1, ?2, 0, 0)",
+            params![data.to_string(), now()],
+        )?;
+        Ok(c.last_insert_rowid())
     }
 
-    pub fn hand_off(&self, channel_id: i64) -> Result<()> {
+    /// Inquiries due for a (re)try: id, data, attempts so far.
+    pub fn due_inquiries(&self) -> Result<Vec<(i64, Value, i64)>> {
+        let c = self.lock();
+        let mut st = c.prepare(
+            "SELECT id, data, attempts FROM inquiry_mail WHERE next_try <= ?1 ORDER BY id LIMIT 20",
+        )?;
+        let rows = st
+            .query_map([now()], |r| {
+                let d: String = r.get(1)?;
+                Ok((
+                    r.get(0)?,
+                    serde_json::from_str(&d).unwrap_or(Value::Null),
+                    r.get(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// Mailed, or given up on: the inquiry leaves the server.
+    pub fn drop_inquiry(&self, id: i64) -> Result<()> {
+        self.lock()
+            .execute("DELETE FROM inquiry_mail WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn retry_inquiry_later(&self, id: i64, after_secs: i64, error: &str) -> Result<()> {
         self.lock().execute(
-            "UPDATE inquiries SET handed_off = 1 WHERE channel_id = ?1",
-            [channel_id],
+            "UPDATE inquiry_mail SET attempts = attempts + 1, next_try = ?1, last_error = ?2 WHERE id = ?3",
+            params![now() + after_secs, error, id],
         )?;
         Ok(())
+    }
+
+    pub fn pending_inquiries(&self) -> Result<i64> {
+        Ok(self
+            .lock()
+            .query_row("SELECT count(*) FROM inquiry_mail", [], |r| r.get(0))?)
     }
 
     pub fn session_user(&self, token: &str) -> Result<Option<User>> {
@@ -972,15 +916,6 @@ impl Store {
         if !is_member(c, channel_id, actor.id)? {
             return Err(Error::NotFound);
         }
-        // Anyone on the internet can become a website visitor: no files.
-        let visitor: bool = c.query_row(
-            "SELECT count(*) > 0 FROM inquiries WHERE visitor_id = ?1",
-            [actor.id],
-            |r| r.get(0),
-        )?;
-        if visitor {
-            return Err(Error::Forbidden);
-        }
         Ok(())
     }
 
@@ -1457,6 +1392,24 @@ fn migrate(c: &Connection) -> Result<()> {
                 created_at INTEGER NOT NULL
             );
             UPDATE meta SET value = '6' WHERE key = 'schema_version';
+            COMMIT;",
+        )?;
+    }
+    if v < 7 {
+        // Website inquiries are mailed, not chatted: the visitor channels of
+        // v6 go, and inquiries wait here only until mailed.
+        c.execute_batch(
+            "BEGIN;
+            DROP TABLE inquiries;
+            CREATE TABLE inquiry_mail (
+                id INTEGER PRIMARY KEY,
+                data TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                attempts INTEGER NOT NULL,
+                next_try INTEGER NOT NULL,
+                last_error TEXT
+            );
+            UPDATE meta SET value = '7' WHERE key = 'schema_version';
             COMMIT;",
         )?;
     }

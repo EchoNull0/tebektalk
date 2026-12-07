@@ -9,22 +9,12 @@
 </head>
 <body>
 <header><h1 id="title">문의</h1></header>
-<section id="intro" hidden>
-  <p id="notice"></p>
-  <form id="start">
-    <label>이름 또는 회사명 (선택) <input id="name" maxlength="40" autocomplete="organization"></label>
-    <button type="submit">문의 시작</button>
-    <p id="start-error" class="error" role="alert"></p>
-  </form>
-</section>
-<section id="chat" hidden>
-  <ol id="messages" aria-live="polite"></ol>
-  <form id="composer">
-    <textarea id="compose" rows="2" placeholder="메시지를 입력하세요" aria-label="메시지"></textarea>
-    <button type="submit">보내기</button>
-  </form>
-  <p id="conn" class="conn" role="status"></p>
-</section>
+<ol id="messages" aria-live="polite"></ol>
+<div id="choices"></div>
+<form id="composer">
+  <textarea id="compose" rows="2" placeholder="메시지를 입력하세요" aria-label="메시지"></textarea>
+  <button type="submit">보내기</button>
+</form>
 <p id="closed" hidden>문의 기능이 꺼져 있습니다.</p>
 </body>
 </html>

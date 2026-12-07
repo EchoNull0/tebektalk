@@ -16,6 +16,47 @@ PORT = 18384
 STUN_PORT = 18478
 SITE_PORT = 18500
 SITE = f"http://127.0.0.1:{SITE_PORT}"  # a company website on another origin
+SMTP_PORT = 18525
+MAILS = []
+
+
+def smtp_server():
+    """Accepts mail like a provider would, and keeps it in MAILS."""
+    import socket, threading
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", SMTP_PORT))
+    srv.listen()
+
+    def handle(c):
+        f = c.makefile("rb")
+        c.sendall(b"220 test\r\n")
+        while True:
+            line = f.readline()
+            if not line:
+                return
+            up = line.upper()
+            if up.startswith(b"DATA"):
+                c.sendall(b"354 go\r\n")
+                data = b""
+                while (l := f.readline()) != b".\r\n":
+                    data += l
+                MAILS.append(data.decode())
+                c.sendall(b"250 ok\r\n")
+            elif up.startswith(b"QUIT"):
+                c.sendall(b"221 bye\r\n")
+                return
+            else:
+                c.sendall(b"250 ok\r\n")
+
+    def loop():
+        while True:
+            c, _ = srv.accept()
+            threading.Thread(target=handle, args=(c,), daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+
+
+smtp_server()
 BASE = f"http://127.0.0.1:{PORT}"
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -35,7 +76,9 @@ def run(args, stdin=None):
 def serve():
     p = subprocess.Popen([binary, "serve", "--data", work, "--listen", f"127.0.0.1:{PORT}",
                           "--stun", f"127.0.0.1:{STUN_PORT}",
-                          "--inquiries", "sales", "--widget-origins", SITE],
+                          "--inquiry-email", "sales@example.com", "--inquiry-from", "noreply@example.com",
+                          "--widget-origins", SITE],
+                         env=dict(os.environ, TEBEKTALK_SMTP=f"smtp://127.0.0.1:{SMTP_PORT}"),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(100):
         try:
@@ -348,7 +391,7 @@ try:
         expect(theirs.locator(".file.direct .status")).to_contain_text("no longer has this file open", timeout=20000)
         check("once the sender's tab is gone, the receiver is told so", True)
 
-        # website inquiry: a visitor on another site, the bot, then staff
+        # website inquiry: a guide on another site; the inquiry is mailed
         import http.server, threading
         site_dir = os.path.join(work, "site")
         os.makedirs(site_dir, exist_ok=True)
@@ -358,40 +401,44 @@ try:
         handler = lambda *a, **k: http.server.SimpleHTTPRequestHandler(*a, directory=site_dir, **k)
         site = http.server.ThreadingHTTPServer(("127.0.0.1", SITE_PORT), handler)
         threading.Thread(target=site.serve_forever, daemon=True).start()
-        call("POST", "/api/channels", {"name": "sales", "private": True}, token)  # ana's staff channel
         v = browser.new_context().new_page()
         v.on("pageerror", lambda e: errors.append(str(e)))
         v.goto(SITE + "/")
         v.click("#tebektalk-widget-button")
         w = v.frame_locator("#tebektalk-widget-frame")
-        expect(w.locator("#notice")).to_contain_text("자동 안내봇", timeout=T)
-        w.locator("#name").fill("테스트 회사")
-        w.locator("#start button[type=submit]").click()
-        expect(w.locator("#messages li", has_text="안내봇입니다")).to_be_visible(timeout=T)
-        check("a visitor on another site starts an inquiry and the bot greets", True)
-        w.locator("#compose").fill("가격이 궁금해요")
-        w.locator("#compose").press("Enter")
+        expect(w.locator("#messages li.note")).to_contain_text("자동 응답", timeout=T)
+        w.locator("#choices button", has_text="가격").click()
         expect(w.locator("#messages li", has_text="AGPL")).to_be_visible(timeout=T)
-        check("the bot answers from its scenario", True)
-        w.locator("#compose").fill("0")
-        w.locator("#compose").press("Enter")
-        expect(w.locator("#messages li", has_text="담당자를 불렀습니다")).to_be_visible(timeout=T)
-        inquiry = a.locator("#channels a", has_text="문의-")
-        expect(inquiry).to_be_visible(timeout=T)
-        expect(inquiry.locator(".badge")).to_have_text("1", timeout=T)
-        check("staff see the new inquiry live, flagged when a person is asked for", True)
-        inquiry.click()
-        expect(a.locator("#messages .body", has_text="가격이 궁금해요")).to_be_visible(timeout=T)
-        a.fill("#compose", "안녕하세요, 담당자입니다. 몇 분이 쓰실 예정인가요?")
-        a.press("#compose", "Enter")
-        expect(w.locator("#messages li", has_text="담당자입니다")).to_be_visible(timeout=T)
-        check("staff answer reaches the visitor live", True)
-        # Closing and reopening the site keeps the conversation.
-        v.reload()
-        v.click("#tebektalk-widget-button")
-        w = v.frame_locator("#tebektalk-widget-frame")
-        expect(w.locator("#messages li", has_text="담당자입니다")).to_be_visible(timeout=T)
-        check("the conversation continues after the visitor comes back", w.locator("#intro").is_hidden())
+        check("the guide answers from its fixed texts", True)
+
+        def tell(text):
+            w.locator("#compose").fill(text)
+            w.locator("#compose").press("Enter")
+        tell("견적 문의하고 싶어요")
+        expect(w.locator("#messages li", has_text="회사(기관) 이름")).to_be_visible(timeout=T)
+        tell("테스트 회사")
+        tell("김담당")
+        tell("연락 주세요")
+        expect(w.locator("#messages li", has_text="형식으로 적어 주세요")).to_be_visible(timeout=T)
+        tell("kim@test.example.com")
+        expect(w.locator("#choices button", has_text="없음")).to_be_visible(timeout=T)
+        w.locator("#choices button", has_text="없음").click()
+        tell("내부망에서 쓰려고 합니다.\n견적 부탁드립니다.")
+        expect(w.locator("#messages li", has_text="이 내용으로 보낼까요?")).to_contain_text("담당자: 김담당", timeout=T)
+        w.locator("#choices button", has_text="보내기").click()
+        expect(w.locator("#messages li", has_text="접수되었습니다")).to_be_visible(timeout=T)
+        check("a visitor fills the inquiry step by step and sends it", True)
+        for _ in range(100):
+            if MAILS:
+                break
+            time.sleep(0.1)
+        mail = MAILS[0] if MAILS else ""
+        head, _, b64 = mail.partition("\r\n\r\n")
+        body = base64.b64decode("".join(b64.split())).decode() if b64 else ""
+        check("the inquiry arrives by mail with every answer",
+              "Reply-To: <kim@test.example.com>" in head and "회사·기관명: 테스트 회사" in body
+              and "연락처: kim@test.example.com" in body and "견적 부탁드립니다." in body
+              and "예상 인원" not in body)
         site.shutdown()
 
         # sign out ends the session for the stream too

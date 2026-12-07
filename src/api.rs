@@ -94,16 +94,15 @@ pub struct Api {
 }
 
 pub struct Inquiry {
-    /// Everyone in this channel joins each new inquiry.
-    pub staff_channel: String,
-    pub bot_id: Option<i64>,
-    pub scenario: Arc<crate::bot::Scenario>,
+    pub scenario: Arc<crate::inquiry::Scenario>,
     /// Sites allowed to embed the widget (CSP frame-ancestors).
     pub widget_origins: Vec<String>,
+    /// Wakes the mailer when an inquiry is queued.
+    pub wake: Arc<tokio::sync::Notify>,
 }
 
-/// New inquiries per address in the limiter window.
-pub const VISITOR_STARTS: u32 = 10;
+/// Inquiries per address in the limiter window (15 minutes).
+pub const INQUIRIES_PER_ADDRESS: u32 = 5;
 
 impl Api {
     pub fn authenticate(&self, req: &Request) -> Option<User> {
@@ -136,15 +135,14 @@ impl Api {
         }
         if let (["api", "widget", "config"], "GET") = (parts.as_slice(), m) {
             return match self.inquiry.get() {
-                Some(i) => Response::json(
-                    200,
-                    &json!({"enabled": true, "title": i.scenario.title, "notice": i.scenario.notice}),
-                ),
+                Some(i) => {
+                    Response::json(200, &json!({"enabled": true, "scenario": i.scenario.json}))
+                }
                 None => Response::json(200, &json!({"enabled": false})),
             };
         }
-        if let (["api", "visitor", "start"], "POST") = (parts.as_slice(), m) {
-            return self.start_inquiry(req);
+        if let (["api", "inquiry"], "POST") = (parts.as_slice(), m) {
+            return self.inquire(req);
         }
         let Some(user) = self.authenticate(req) else {
             return Response::error(401, "sign in first");
@@ -350,26 +348,32 @@ impl Api {
         r
     }
 
-    /// A website visitor opens an inquiry (no account needed). Limited per
-    /// address, since anyone can call it.
-    fn start_inquiry(&self, req: &Request) -> Response {
+    /// A website visitor sends an inquiry (no account). It waits in the
+    /// database only until mailed. Limited per address: anyone can call it.
+    fn inquire(&self, req: &Request) -> Response {
         let Some(inq) = self.inquiry.get() else {
             return Response::error(404, "inquiries are not enabled");
         };
-        let key = [format!("visitor:{}", crate::limit::ip_key(req.client_ip))];
-        if let Some(wait) = self.limiter.blocked_after(&key, VISITOR_STARTS) {
-            let mut r = Response::error(429, "too many new inquiries from here, try again later");
+        let key = [format!("inquiry:{}", crate::limit::ip_key(req.client_ip))];
+        if let Some(wait) = self.limiter.blocked_after(&key, INQUIRIES_PER_ADDRESS) {
+            let mut r = Response::error(429, "too many inquiries from here, try again later");
             r.headers.push(("retry-after".into(), wait.to_string()));
             return r;
         }
+        let Ok(body) = serde_json::from_str::<Value>(&req.body) else {
+            return Response::error(400, "body is not JSON");
+        };
+        let values = match inq.scenario.check(&body["fields"]) {
+            Ok(v) => v,
+            Err(e) => return Response::error(400, &e),
+        };
         self.limiter.failed(&key);
-        let body: Value = serde_json::from_str(&req.body).unwrap_or(json!({}));
-        let name = body["name"].as_str().unwrap_or("");
-        match self
-            .store
-            .start_inquiry(name, &inq.staff_channel, inq.bot_id)
-        {
-            Ok((token, ch)) => Response::json(201, &json!({"token": token, "channel": ch})),
+        let data = crate::inquiry::to_mail_data(&inq.scenario.title, &values, crate::util::now());
+        match self.store.queue_inquiry(&data) {
+            Ok(_) => {
+                inq.wake.notify_one();
+                Response::json(201, &json!({}))
+            }
             Err(e) => from_err(e),
         }
     }

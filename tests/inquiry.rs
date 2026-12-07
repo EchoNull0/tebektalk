@@ -1,53 +1,108 @@
-//! Website inquiries: a visitor without an account, the scenario bot, and
-//! staff taking over.
+//! Website inquiries: checked, queued, and mailed through SMTP; nothing kept
+//! once mailed. A small SMTP server stands in for the mail provider.
 
-use futures_util::StreamExt;
+use base64::Engine;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tebektalk::store::{Role, Store};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::Message;
+use tebektalk::mail::SmtpUrl;
+use tebektalk::store::Store;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+/// A minimal SMTP server: records each message; `reject_rcpt` refuses
+/// recipients; `starttls` advertises STARTTLS (but cannot do it).
+async fn smtp_server(reject_rcpt: bool, starttls: bool) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let g = got.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((s, _)) = l.accept().await else { return };
+            let g = g.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = s.into_split();
+                let mut r = BufReader::new(r);
+                w.write_all(b"220 test ESMTP\r\n").await.unwrap();
+                let mut line = String::new();
+                let mut log = String::new();
+                loop {
+                    line.clear();
+                    if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    log += &line;
+                    let up = line.to_ascii_uppercase();
+                    let reply: &[u8] = if up.starts_with("EHLO") {
+                        if starttls {
+                            b"250-test\r\n250 STARTTLS\r\n"
+                        } else {
+                            b"250-test\r\n250 8BITMIME\r\n"
+                        }
+                    } else if up.starts_with("RCPT") && reject_rcpt {
+                        b"550 no such user\r\n"
+                    } else if up.starts_with("DATA") {
+                        w.write_all(b"354 go ahead\r\n").await.unwrap();
+                        let mut data = String::new();
+                        loop {
+                            let mut l2 = String::new();
+                            r.read_line(&mut l2).await.unwrap();
+                            if l2 == ".\r\n" {
+                                break;
+                            }
+                            data += &l2;
+                        }
+                        g.lock().unwrap().push(format!("{log}\n--DATA--\n{data}"));
+                        b"250 queued\r\n"
+                    } else if up.starts_with("QUIT") {
+                        w.write_all(b"221 bye\r\n").await.unwrap();
+                        break;
+                    } else {
+                        b"250 ok\r\n"
+                    };
+                    w.write_all(reply).await.unwrap();
+                }
+            });
+        }
+    });
+    (port, got)
+}
 
 struct Server {
     addr: String,
     store: Arc<Store>,
 }
 
-async fn start(enabled: bool) -> Server {
+async fn start(smtp_port: Option<u16>) -> Server {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let app = tebektalk::server::App::new(store.clone());
-    if enabled {
-        let bot = tebektalk::bot::bot_user(&store).unwrap();
-        let sc = Arc::new(tebektalk::bot::Scenario::default_korean());
+    if let Some(port) = smtp_port {
+        let wake = Arc::new(tokio::sync::Notify::new());
         let _ = app.api.inquiry.set(tebektalk::api::Inquiry {
-            staff_channel: "sales".into(),
-            bot_id: Some(bot.id),
-            scenario: sc.clone(),
+            scenario: Arc::new(tebektalk::inquiry::Scenario::default_korean()),
             widget_origins: vec!["https://www.example.com".into()],
+            wake: wake.clone(),
         });
-        tokio::spawn(tebektalk::bot::run(store.clone(), bot, sc));
+        let url = SmtpUrl::parse(&format!("smtp://127.0.0.1:{port}")).unwrap();
+        tokio::spawn(tebektalk::mail::run_inquiries(
+            store.clone(),
+            url,
+            "noreply@example.com".into(),
+            "sales@example.com".into(),
+            wake,
+        ));
     }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     tokio::spawn(tebektalk::server::serve(listener, app));
     Server { addr, store }
 }
 
-async fn http(
-    addr: &str,
-    method: &str,
-    path: &str,
-    token: Option<&str>,
-    body: Option<Value>,
-) -> (u16, Value, String) {
+async fn http(addr: &str, method: &str, path: &str, body: Option<Value>) -> (u16, Value, String) {
     let mut s = TcpStream::connect(addr).await.unwrap();
     let body = body.map(|b| b.to_string()).unwrap_or_default();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
-    if let Some(t) = token {
-        req += &format!("Authorization: Bearer {t}\r\n");
-    }
     if method != "GET" {
         req += "Content-Type: application/json\r\n";
     }
@@ -64,337 +119,200 @@ async fn http(
     )
 }
 
-async fn login(s: &Server, name: &str, role: Role) -> (String, i64) {
-    let hash = tebektalk::auth::hash_password("password-123").unwrap();
-    s.store.create_user(name, "", &hash, role).unwrap();
-    let (_, v, _) = http(
-        &s.addr,
-        "POST",
-        "/api/login",
-        None,
-        Some(json!({"name": name, "password": "password-123"})),
-    )
-    .await;
-    (
-        v["token"].as_str().unwrap().to_string(),
-        v["user"]["id"].as_i64().unwrap(),
-    )
+fn good() -> Value {
+    json!({"company": "테스트 주식회사", "name": "김담당", "contact": "kim@test.example.com",
+           "users": "50명", "message": "도입 견적을 받고 싶습니다.\n내부망에서 쓸 수 있나요?"})
 }
 
-type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
-
-/// Connects the way the widget does: token in the query, no header.
-async fn ws(addr: &str, token: &str) -> Ws {
-    let (w, _) =
-        tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws?access_token={token}"))
-            .await
-            .unwrap();
-    w
-}
-
-async fn next_posted(w: &mut Ws, channel: i64) -> Option<Value> {
-    loop {
-        match tokio::time::timeout(Duration::from_secs(3), w.next()).await {
-            Ok(Some(Ok(Message::Text(t)))) => {
-                let v: Value = serde_json::from_str(&t).unwrap();
-                if v["kind"] == "message_posted" && v["data"]["channel_id"] == channel {
-                    return Some(v["data"].clone());
-                }
-            }
-            Ok(Some(Ok(_))) => continue,
-            _ => return None,
+async fn wait_for<T>(mut f: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..60 {
+        if let Some(v) = f() {
+            return v;
         }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    panic!("timed out");
 }
 
-/// The next message in `channel` written by `author`, skipping others.
-async fn next_by(w: &mut Ws, channel: i64, author: i64) -> Option<Value> {
-    loop {
-        let m = next_posted(w, channel).await?;
-        if m["user_id"] == author {
-            return Some(m);
-        }
-    }
-}
-
-async fn quiet(w: &mut Ws, channel: i64) -> bool {
-    loop {
-        match tokio::time::timeout(Duration::from_millis(600), w.next()).await {
-            Ok(Some(Ok(Message::Text(t)))) => {
-                let v: Value = serde_json::from_str(&t).unwrap();
-                if v["kind"] == "message_posted" && v["data"]["channel_id"] == channel {
-                    return false;
-                }
-            }
-            Ok(Some(Ok(_))) => continue,
-            _ => return true,
-        }
-    }
-}
-
-async fn say(s: &Server, token: &str, ch: i64, body: &str) -> u16 {
-    http(
-        &s.addr,
-        "POST",
-        "/api/messages",
-        Some(token),
-        Some(json!({"channel_id": ch, "body": body})),
+fn decode_body(data: &str) -> String {
+    let (_, b64) = data.split_once("\r\n\r\n").unwrap();
+    let raw: String = b64.split_whitespace().collect();
+    String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(raw)
+            .unwrap(),
     )
-    .await
-    .0
+    .unwrap()
 }
 
 #[tokio::test]
-async fn visitor_bot_and_staff() {
-    let s = start(true).await;
-    let (ta, _) = login(&s, "ana", Role::Admin).await;
-    let (tb, bid) = login(&s, "ben", Role::Member).await;
-    let (tc, _) = login(&s, "cat", Role::Member).await;
-    // Before the staff channel exists, inquiries cannot start.
-    let (st, _, _) = http(&s.addr, "POST", "/api/visitor/start", None, Some(json!({}))).await;
-    assert_eq!(st, 400);
-    let (_, sales, _) = http(
-        &s.addr,
-        "POST",
-        "/api/channels",
-        Some(&ta),
-        Some(json!({"name": "sales", "private": true})),
-    )
-    .await;
-    let sales = sales["id"].as_i64().unwrap();
-    http(
-        &s.addr,
-        "POST",
-        &format!("/api/channels/{sales}/members"),
-        Some(&ta),
-        Some(json!({"user_id": bid})),
-    )
-    .await;
+async fn an_inquiry_is_mailed_and_then_forgotten() {
+    let (port, got) = smtp_server(false, false).await;
+    let s = start(Some(port)).await;
+    let (st, cfg, _) = http(&s.addr, "GET", "/api/widget/config", None).await;
+    assert_eq!(st, 200);
+    assert_eq!(cfg["scenario"]["fields"][0]["key"], "company");
 
-    let mut staff = ws(&s.addr, &tb).await;
     let (st, v, _) = http(
         &s.addr,
         "POST",
-        "/api/visitor/start",
-        None,
-        Some(json!({"name": "테스트 회사"})),
+        "/api/inquiry",
+        Some(json!({"fields": good()})),
     )
     .await;
     assert_eq!(st, 201, "{v}");
-    let tv = v["token"].as_str().unwrap().to_string();
-    let ch = v["channel"]["id"].as_i64().unwrap();
-    let mut visitor = ws(&s.addr, &tv).await;
-    let bot = s.store.user_by_name("inquiry-bot").unwrap().unwrap().id;
-
-    // The bot greets; staff see it too.
-    let greet = next_by(&mut staff, ch, bot).await.expect("greeting");
-    assert!(greet["body"].as_str().unwrap().contains("안내봇"));
-
-    // What the visitor can see: only their own conversation.
-    let (_, state, _) = http(&s.addr, "GET", "/api/state", Some(&tv), None).await;
-    assert_eq!(state["me"]["display_name"], "테스트 회사");
-    assert_eq!(state["me"]["role"], "guest");
-    let chans: Vec<i64> = state["channels"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["id"].as_i64().unwrap())
-        .collect();
-    assert_eq!(chans, [ch]);
+    let mail = wait_for(|| got.lock().unwrap().first().cloned()).await;
+    assert!(mail.contains("MAIL FROM:<noreply@example.com>"), "{mail}");
+    assert!(mail.contains("RCPT TO:<sales@example.com>"));
+    let data = mail.split("--DATA--\n").nth(1).unwrap();
     assert!(
-        state["users"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|u| u["name"] != "cat")
+        data.contains("Reply-To: <kim@test.example.com>"),
+        "replying goes to the visitor"
     );
-    assert_eq!(
-        http(
-            &s.addr,
-            "GET",
-            &format!("/api/channels/{sales}/messages"),
-            Some(&tv),
-            None
-        )
-        .await
-        .0,
-        404
-    );
-    assert_eq!(
-        http(
-            &s.addr,
-            "POST",
-            "/api/channels",
-            Some(&tv),
-            Some(json!({"name": "x"}))
-        )
-        .await
-        .0,
-        403
-    );
-    assert_eq!(
-        http(
-            &s.addr,
-            "POST",
-            "/api/dms",
-            Some(&tv),
-            Some(json!({"user_ids": [bid]}))
-        )
-        .await
-        .0,
-        403
-    );
-    assert_eq!(
-        http(
-            &s.addr,
-            "POST",
-            "/api/files/offer",
-            Some(&tv),
-            Some(json!({"channel_id": ch, "name": "a", "size": 1}))
-        )
-        .await
-        .0,
-        403,
-        "visitors cannot put files here"
-    );
-    // Someone outside the staff channel does not see inquiries.
-    assert_eq!(
-        http(
-            &s.addr,
-            "GET",
-            &format!("/api/channels/{ch}/messages"),
-            Some(&tc),
-            None
-        )
-        .await
-        .0,
-        404
-    );
-
-    // Scenario answers.
-    // Whether the greeting reached this stream depends on timing; skip it.
-    assert_eq!(say(&s, &tv, ch, "가격이 궁금합니다").await, 201);
-    let reply = loop {
-        let m = next_by(&mut visitor, ch, bot).await.expect("bot reply");
-        if !m["body"].as_str().unwrap().contains("안내봇입니다") {
-            break m;
-        }
-    };
-    assert!(reply["body"].as_str().unwrap().contains("AGPL"), "{reply}");
-    say(&s, &tv, ch, "모르는 말").await;
-    next_posted(&mut visitor, ch).await.unwrap();
-    assert!(
-        next_posted(&mut visitor, ch).await.unwrap()["body"]
-            .as_str()
-            .unwrap()
-            .contains("알아듣지 못했어요")
-    );
-    // Asking for a person: the bot calls staff (a channel mention) and stops.
-    say(&s, &tv, ch, "0").await;
-    let h = next_by(&mut visitor, ch, bot).await.unwrap();
-    assert!(h["body"].as_str().unwrap().contains("담당자를 불렀습니다"));
-    assert_eq!(h["mention_channel"], true);
-    say(&s, &tv, ch, "1").await;
-    next_posted(&mut visitor, ch).await.unwrap();
-    assert!(
-        quiet(&mut visitor, ch).await,
-        "bot is silent after handing off"
-    );
-    // Staff answer in the same channel; the visitor gets it live.
-    assert_eq!(say(&s, &tb, ch, "안녕하세요, 담당자 벤입니다").await, 201);
-    assert_eq!(
-        next_posted(&mut visitor, ch).await.unwrap()["body"],
-        "안녕하세요, 담당자 벤입니다"
-    );
-
-    // Another inquiry: a person answering first also silences the bot.
-    let (_, v2, _) = http(&s.addr, "POST", "/api/visitor/start", None, Some(json!({}))).await;
-    let (tv2, ch2) = (
-        v2["token"].as_str().unwrap().to_string(),
-        v2["channel"]["id"].as_i64().unwrap(),
-    );
-    // The greeting may come before the visitor's stream opens (the widget
-    // loads history first, as here).
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let (_, hist, _) = http(
-        &s.addr,
-        "GET",
-        &format!("/api/channels/{ch2}/messages"),
-        Some(&tv2),
-        None,
-    )
-    .await;
-    assert!(
-        hist["messages"][0]["body"]
-            .as_str()
-            .unwrap()
-            .contains("안내봇")
-    );
-    let mut w2 = ws(&s.addr, &tv2).await;
-    assert_eq!(
-        v2["channel"]["members"].as_array().unwrap().len(),
-        4,
-        "ana, ben, the bot, the visitor"
-    );
-    say(&s, &ta, ch2, "제가 도와드릴게요").await;
-    next_posted(&mut w2, ch2).await.unwrap();
-    say(&s, &tv2, ch2, "1").await;
-    next_posted(&mut w2, ch2).await.unwrap();
-    assert!(quiet(&mut w2, ch2).await);
-    // Default name.
-    let (_, st2, _) = http(&s.addr, "GET", "/api/state", Some(&tv2), None).await;
-    assert_eq!(st2["me"]["display_name"], "방문자");
-
-    // Anyone can start one, so starts are limited per address.
-    let mut last = 0;
-    for _ in 0..12 {
-        last = http(&s.addr, "POST", "/api/visitor/start", None, Some(json!({})))
-            .await
-            .0;
+    assert!(data.contains("Subject: =?UTF-8?B?"));
+    let body = decode_body(data);
+    for want in [
+        "회사·기관명: 테스트 주식회사",
+        "담당자: 김담당",
+        "연락처: kim@test.example.com",
+        "예상 인원: 50명",
+        "문의 내용:\r\n도입 견적을 받고 싶습니다.\r\n내부망에서 쓸 수 있나요?",
+    ] {
+        assert!(body.contains(want), "{want:?} not in {body}");
     }
-    assert_eq!(last, 429);
+    wait_for(|| (s.store.pending_inquiries().unwrap() == 0).then_some(())).await;
+
+    // A phone number is fine as a contact (no Reply-To then); optional
+    // fields may be left out.
+    let mut f = good();
+    f["contact"] = json!("010-1234-5678");
+    f.as_object_mut().unwrap().remove("users");
+    assert_eq!(
+        http(&s.addr, "POST", "/api/inquiry", Some(json!({"fields": f})))
+            .await
+            .0,
+        201
+    );
+    let mail = wait_for(|| got.lock().unwrap().get(1).cloned()).await;
+    assert!(!mail.contains("Reply-To"));
+}
+
+#[tokio::test]
+async fn bad_inquiries_are_refused_and_senders_limited() {
+    let (port, _got) = smtp_server(false, false).await;
+    let s = start(Some(port)).await;
+    let bad = |f: Value| {
+        let a = s.addr.clone();
+        async move { http(&a, "POST", "/api/inquiry", Some(json!({"fields": f}))).await }
+    };
+    let mut f = good();
+    f.as_object_mut().unwrap().remove("contact");
+    let (st, v, _) = bad(f).await;
+    assert_eq!((st, v["error"].as_str()), (400, Some("연락처: required")));
+    let mut f = good();
+    f["contact"] = json!("내일 전화 주세요");
+    assert_eq!(bad(f).await.0, 400);
+    let mut f = good();
+    f["contact"] = json!("a@b.com\r\nBcc: x@y.com");
+    assert_eq!(
+        bad(f).await.0,
+        400,
+        "no header injection through the contact"
+    );
+    let mut f = good();
+    f["message"] = json!("가".repeat(2001));
+    assert_eq!(bad(f).await.0, 400);
+    let mut f = good();
+    f["extra"] = json!("x");
+    assert_eq!(bad(f).await.0, 400);
+    assert_eq!(bad(json!("not an object")).await.0, 400);
+    assert_eq!(s.store.pending_inquiries().unwrap(), 0);
+    // Refusals do not count; five accepted inquiries do.
+    for _ in 0..5 {
+        assert_eq!(bad(good()).await.0, 201);
+    }
+    assert_eq!(bad(good()).await.0, 429);
+
+    let off = start(None).await;
+    assert_eq!(
+        http(
+            &off.addr,
+            "POST",
+            "/api/inquiry",
+            Some(json!({"fields": good()}))
+        )
+        .await
+        .0,
+        404
+    );
+    assert_eq!(
+        http(&off.addr, "GET", "/api/widget/config", None).await.1["enabled"],
+        false
+    );
+    assert_eq!(http(&off.addr, "GET", "/widget", None).await.0, 404);
+}
+
+#[tokio::test]
+async fn a_refused_mail_waits_for_a_retry() {
+    let (port, got) = smtp_server(true, false).await;
+    let s = start(Some(port)).await;
+    assert_eq!(
+        http(
+            &s.addr,
+            "POST",
+            "/api/inquiry",
+            Some(json!({"fields": good()}))
+        )
+        .await
+        .0,
+        201
+    );
+    // Tried once, refused at RCPT, kept for later (next try in a minute).
+    wait_for(|| {
+        let due = s.store.due_inquiries().unwrap();
+        (due.is_empty() && s.store.pending_inquiries().unwrap() == 1).then_some(())
+    })
+    .await;
+    assert!(got.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn starttls_is_required_when_asked_for() {
+    // The server offers STARTTLS but cannot do TLS; and one that does not
+    // offer it at all. Neither may receive the mail in the clear.
+    for offer in [false, true] {
+        let (port, got) = smtp_server(false, offer).await;
+        let url = SmtpUrl::parse(&format!("smtp+starttls://u:p@127.0.0.1:{port}")).unwrap();
+        let mail = tebektalk::mail::Mail {
+            from: "a@example.com".into(),
+            to: "b@example.com".into(),
+            reply_to: None,
+            subject: "s".into(),
+            body: "secret".into(),
+        };
+        let r = tebektalk::mail::send(&url, &mail).await;
+        assert!(r.is_err(), "offer={offer}");
+        assert!(got.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
 async fn widget_pages_follow_the_settings() {
-    let s = start(true).await;
-    let (st, cfg, _) = http(&s.addr, "GET", "/api/widget/config", None, None).await;
-    assert_eq!(st, 200);
-    assert_eq!(cfg["enabled"], true);
-    assert_eq!(cfg["title"], "Tebektalk 문의");
-    let (st, _, head) = http(&s.addr, "GET", "/widget", None, None).await;
+    let (port, _) = smtp_server(false, false).await;
+    let s = start(Some(port)).await;
+    let (st, _, head) = http(&s.addr, "GET", "/widget", None).await;
     assert_eq!(st, 200);
     assert!(
         head.contains("frame-ancestors https://www.example.com"),
         "{head}"
     );
     assert!(!head.to_lowercase().contains("x-frame-options"));
-    let (st, _, head) = http(&s.addr, "GET", "/embed.js", None, None).await;
+    let (st, _, head) = http(&s.addr, "GET", "/embed.js", None).await;
     assert_eq!(st, 200);
     assert!(head.contains("text/javascript"));
-    // The main app still refuses to be framed.
-    let (_, _, head) = http(&s.addr, "GET", "/", None, None).await;
-    assert!(head.contains("frame-ancestors 'none'"));
-
-    let off = start(false).await;
-    assert_eq!(http(&off.addr, "GET", "/widget", None, None).await.0, 404);
-    assert_eq!(http(&off.addr, "GET", "/embed.js", None, None).await.0, 404);
-    assert_eq!(
-        http(
-            &off.addr,
-            "POST",
-            "/api/visitor/start",
-            None,
-            Some(json!({}))
-        )
-        .await
-        .0,
-        404
-    );
-    assert_eq!(
-        http(&off.addr, "GET", "/api/widget/config", None, None)
-            .await
-            .1["enabled"],
-        false
+    let (_, _, head) = http(&s.addr, "GET", "/", None).await;
+    assert!(
+        head.contains("frame-ancestors 'none'"),
+        "the app itself is never framed"
     );
 }
