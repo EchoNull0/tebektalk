@@ -325,6 +325,10 @@ pub fn payload(push: &Push, note: &crate::store::PushNote) -> Vec<u8> {
         crate::store::PushNote::Test => {
             json!({"title": "Tebektalk", "body": "알림이 켜졌습니다.", "tag": "test"})
         }
+        crate::store::PushNote::Secret { chat_id } => {
+            json!({"title": "Tebektalk", "body": "새 비밀 메시지가 있습니다.",
+                   "tag": format!("s{chat_id}"), "secret_chat": chat_id})
+        }
         crate::store::PushNote::Message {
             channel_id,
             message_id,

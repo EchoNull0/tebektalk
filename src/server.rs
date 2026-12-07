@@ -216,11 +216,18 @@ where
 const MERGE_PAGES: u32 = 32;
 
 /// Keeps the search index merged, a small step at a time, so posting never
-/// does a large merge itself.
+/// does a large merge itself; hourly, drops expired secret messages.
 async fn search_upkeep(store: Arc<Store>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut n: u64 = 0;
     loop {
         tick.tick().await;
+        n += 1;
+        if n % 3600 == 1 {
+            // Hourly: secret messages no device fetched in time.
+            let s = store.clone();
+            let _ = tokio::task::spawn_blocking(move || s.prune_secret_messages()).await;
+        }
         loop {
             let s = store.clone();
             match tokio::task::spawn_blocking(move || s.search_merge_step(MERGE_PAGES)).await {

@@ -357,6 +357,65 @@ impl Api {
                     .remove_push_sub(&user, endpoint)
                     .map(|removed| (200, json!({"removed": removed})))
             }
+            (["api", "secret"], "GET") => self.store.secret_state(&user).map(|v| (200, v)),
+            (["api", "secret", "devices"], "POST") => {
+                self.store.add_secret_device(&user, &body).map(|v| (201, v))
+            }
+            (["api", "secret", "devices", id], "POST") => self
+                .store
+                .refill_secret_device(&user, parse_id(id), &body)
+                .map(|v| (200, v)),
+            (["api", "secret", "devices", id, "remove"], "POST") => self
+                .store
+                .remove_secret_device(&user, parse_id(id))
+                .map(|_| (200, json!({}))),
+            (["api", "secret", "users", id, "devices"], "GET") => self
+                .store
+                .secret_devices_of(&user, parse_id(id))
+                .map(|v| (200, json!({"devices": v}))),
+            (["api", "secret", "chats"], "POST") => {
+                let (Some(mine), Some(peer)) =
+                    (body["device_id"].as_i64(), body["peer_device"].as_i64())
+                else {
+                    return Response::error(400, "device_id and peer_device: device ids");
+                };
+                self.store
+                    .start_secret_chat(&user, mine, peer)
+                    .map(|v| (201, v))
+            }
+            (["api", "secret", "chats", id, "end"], "POST") => self
+                .store
+                .end_secret_chat(&user, parse_id(id))
+                .map(|_| (200, json!({}))),
+            (["api", "secret", "chats", id, "messages"], "POST") => {
+                let Some(from) = body["from_device"].as_i64() else {
+                    return Response::error(400, "from_device: device id");
+                };
+                self.store
+                    .send_secret(&user, parse_id(id), from, &body["data"])
+                    .map(|v| (201, v))
+            }
+            (["api", "secret", "inbox"], "GET") => {
+                let device = query_param(&req.query, "device")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let limit = query_param(&req.query, "limit")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(200usize)
+                    .min(500);
+                self.store
+                    .secret_inbox(&user, device, limit)
+                    .map(|v| (200, json!({"messages": v})))
+            }
+            (["api", "secret", "inbox", "ack"], "POST") => {
+                let (Some(device), Some(upto)) = (body["device"].as_i64(), body["upto"].as_i64())
+                else {
+                    return Response::error(400, "device and upto: numbers");
+                };
+                self.store
+                    .ack_secret(&user, device, upto)
+                    .map(|n| (200, json!({"removed": n})))
+            }
             (["api", "push", "test"], "POST") => {
                 let Some(p) = self.push.get() else {
                     return Response::error(404, "notifications are not enabled");

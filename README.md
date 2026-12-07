@@ -124,3 +124,16 @@ Over HTTPS, responses carry HSTS and cookies are `Secure`.
   `PushSubscription.toJSON()`), `/api/push/unsubscribe` (`endpoint`),
   `/api/push/test`. Only the known push services' hosts are accepted as
   endpoints, so the server cannot be made to post elsewhere.
+- Secret chats (one-to-one, end-to-end encrypted, like Telegram's secret
+  chats): between two devices, with the Signal protocol's design (X3DH,
+  then a Double Ratchet) on WebCrypto P-256 (`web/e2ee.js`). The server
+  stores public keys and relays ciphertext it cannot read; each message is
+  deleted from the server once the receiving device confirms it (or after
+  30 days undelivered). Secret chats are never searched on the server, never
+  in history, and their notifications say only "new secret message". Both
+  people can compare a safety number to rule out a swapped key. A new device
+  starts without the old messages. API under `/api/secret`: `devices`
+  (register a device's public keys; refill one-time prekeys), `users/ID/devices`,
+  `chats` (start: returns the other device's keys with one one-time prekey,
+  handed out once), `chats/ID/messages`, `chats/ID/end`, `inbox?device=ID`,
+  `inbox/ack`. A `secret_message` event tells the device to fetch.

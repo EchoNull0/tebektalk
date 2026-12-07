@@ -7,14 +7,17 @@
 //! the reader's memberships at that moment.
 
 use crate::util::{now, now_ms, random_token, token_hash};
+
+mod secret;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+pub use secret::{MAX_CIPHERTEXT, MAX_DEVICES, MAX_PREKEYS};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::watch;
 
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 /// Push subscriptions kept per user (browsers and devices); the oldest go.
 pub const MAX_PUSH_SUBS: i64 = 10;
 pub const MAX_BODY_CHARS: usize = 8000;
@@ -540,14 +543,18 @@ impl Store {
     pub fn take_push_batch(&self, n: usize) -> Result<Vec<PushJob>> {
         let mut c = self.lock();
         let tx = c.transaction()?;
-        let queued: Vec<(i64, i64, Option<i64>)> = {
-            let mut st =
-                tx.prepare("SELECT id, user_id, message_id FROM push_queue ORDER BY id LIMIT ?1")?;
-            st.query_map([n as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<std::result::Result<_, _>>()?
+        type Queued = (i64, i64, Option<i64>, Option<i64>);
+        let queued: Vec<Queued> = {
+            let mut st = tx.prepare(
+                "SELECT id, user_id, message_id, secret_chat FROM push_queue ORDER BY id LIMIT ?1",
+            )?;
+            st.query_map([n as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?
         };
         let mut jobs = Vec::new();
-        for (qid, uid, mid) in queued {
+        for (qid, uid, mid, secret_chat) in queued {
             tx.execute("DELETE FROM push_queue WHERE id = ?1", [qid])?;
             let subs: Vec<PushSub> = {
                 let mut st = tx.prepare_cached(
@@ -566,6 +573,17 @@ impl Store {
                 .collect::<std::result::Result<_, _>>()?
             };
             if subs.is_empty() {
+                continue;
+            }
+            if let Some(chat_id) = secret_chat {
+                // No sender, no text: the server does not know the text, and
+                // even who wrote is left out of what the push service sees.
+                jobs.push(PushJob {
+                    user_id: uid,
+                    always: false,
+                    note: PushNote::Secret { chat_id },
+                    subs,
+                });
                 continue;
             }
             let Some(mid) = mid else {
@@ -1837,6 +1855,10 @@ fn migrate(c: &Connection) -> Result<()> {
             COMMIT;",
         )?;
     }
+    if v < 11 {
+        // Secret chats (store/secret.rs).
+        c.execute_batch(secret::SCHEMA_V11)?;
+    }
     Ok(())
 }
 
@@ -2067,6 +2089,10 @@ pub struct PushSub {
 
 pub enum PushNote {
     Test,
+    /// A message in a secret chat: nothing about it is shown.
+    Secret {
+        chat_id: i64,
+    },
     Message {
         channel_id: i64,
         message_id: i64,
