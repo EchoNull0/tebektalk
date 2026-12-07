@@ -5,6 +5,7 @@ use tebektalk::store::{Role, Store};
 
 const USAGE: &str = "usage:
   tebektalk serve [--data DIR] [--listen ADDR] [--max-upload-mb N]
+                  [--stun UDP-ADDR] [--ice-servers JSON]
   tebektalk user add NAME [--role admin|member|guest] [--display-name TEXT] [--data DIR]
       (reads the password from standard input)";
 
@@ -43,11 +44,36 @@ fn open_store(args: &[String]) -> Arc<Store> {
     Arc::new(store)
 }
 
+/// Peer-to-peer file settings: `--ice-servers JSON` (RTCIceServer list, e.g.
+/// a TURN server) and `--stun ADDR` (run the built-in STUN server on a UDP
+/// address; browsers use it at this server's host name).
+fn rtc_config(args: &[String]) -> (serde_json::Value, Option<String>) {
+    let ice: serde_json::Value = match opt(args, "--ice-servers") {
+        Some(j) => serde_json::from_str(&j)
+            .ok()
+            .filter(serde_json::Value::is_array)
+            .unwrap_or_else(|| die("--ice-servers: a JSON list of RTCIceServer objects")),
+        None => serde_json::json!([]),
+    };
+    let stun = opt(args, "--stun");
+    let port = stun.as_deref().map(|a| {
+        a.parse::<std::net::SocketAddr>()
+            .unwrap_or_else(|_| die("--stun: an address like 0.0.0.0:3478"))
+            .port()
+    });
+    (
+        serde_json::json!({"ice_servers": ice, "stun_port": port}),
+        stun,
+    )
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("serve") => {
             let store = open_store(&args);
+            let (rtc, stun) = rtc_config(&args);
+            store.set_rtc(rtc);
             let listen = opt(&args, "--listen").unwrap_or_else(|| "127.0.0.1:8080".into());
             let rt = tokio::runtime::Runtime::new().unwrap_or_else(|e| die(&e.to_string()));
             rt.block_on(async {
@@ -55,6 +81,13 @@ fn main() {
                     .await
                     .unwrap_or_else(|e| die(&format!("{listen}: {e}")));
                 eprintln!("tebektalk listening on http://{listen}");
+                if let Some(addr) = stun {
+                    let sock = tokio::net::UdpSocket::bind(&addr)
+                        .await
+                        .unwrap_or_else(|e| die(&format!("--stun {addr}: {e}")));
+                    eprintln!("STUN on udp {addr}");
+                    tokio::spawn(tebektalk::stun::serve(sock));
+                }
                 tebektalk::server::serve(listener, tebektalk::server::App::new(store)).await;
             });
         }

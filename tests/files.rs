@@ -479,3 +479,174 @@ async fn without_storage_uploads_are_refused() {
         503
     );
 }
+
+// ---- peer to peer: the server only passes signals ----
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+async fn ws(addr: &str, token: &str) -> Ws {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = format!("ws://{addr}/api/ws").into_client_request().unwrap();
+    req.headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut w, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    assert_eq!(next_frame(&mut w, "hello").await.unwrap()["type"], "hello");
+    w
+}
+
+/// The next text frame of `kind` ("type"), skipping others, within 2 s.
+async fn next_frame(w: &mut Ws, kind: &str) -> Option<Value> {
+    use futures_util::StreamExt;
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), w.next()).await {
+            Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t)))) => {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == kind {
+                    return Some(v);
+                }
+            }
+            Ok(Some(Ok(_))) => continue,
+            _ => return None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn peer_to_peer_files_pass_signals_only_between_allowed_people() {
+    // No file storage at all: direct files still work.
+    let s = start("p2p", false).await;
+    let (ta, aid) = login(&s.addr, &s.store, "ana", Role::Member).await;
+    let (tb, bid) = login(&s.addr, &s.store, "ben", Role::Member).await;
+    let (tc, cid) = login(&s.addr, &s.store, "cat", Role::Member).await;
+    let ch = post_json(
+        &s.addr,
+        &ta,
+        "/api/channels",
+        &json!({"name": "team", "private": true}),
+    )
+    .await
+    .json()["id"]
+        .as_i64()
+        .unwrap();
+    post_json(
+        &s.addr,
+        &ta,
+        &format!("/api/channels/{ch}/members"),
+        &json!({"user_id": bid}),
+    )
+    .await;
+
+    let offer = |size: i64| {
+        let (a, t) = (s.addr.clone(), ta.clone());
+        async move {
+            post_json(
+                &a,
+                &t,
+                "/api/files/offer",
+                &json!({"channel_id": ch, "name": "영상.mp4", "size": size, "type": "video/mp4"}),
+            )
+            .await
+        }
+    };
+    assert_eq!(offer(0).await.status, 400);
+    assert_eq!(offer(5 * 1024 * 1024 * 1024).await.status, 400);
+    let r = offer(3_000_000_000).await;
+    assert_eq!(
+        r.status, 201,
+        "large files are fine: the bytes never come here"
+    );
+    let f = r.json();
+    assert_eq!(f["storage"], "p2p");
+    let fid = f["id"].as_i64().unwrap();
+    let r = post_json(
+        &s.addr,
+        &ta,
+        "/api/messages",
+        &json!({"channel_id": ch, "body": "", "file_ids": [fid]}),
+    )
+    .await;
+    assert_eq!(r.status, 201);
+    assert_eq!(r.json()["files"][0]["uploader"], aid);
+    // Nothing to download from the server.
+    assert_eq!(
+        get(&s.addr, &tb, &format!("/api/files/{fid}")).await.status,
+        404
+    );
+
+    let signal = |t: String, to: i64, data: Value| {
+        let a = s.addr.clone();
+        async move {
+            post_json(
+                &a,
+                &t,
+                &format!("/api/files/{fid}/signal"),
+                &json!({"to": to, "data": data}),
+            )
+            .await
+        }
+    };
+    // Sender offline: nobody takes it.
+    let r = signal(tb.clone(), aid, json!({"kind": "offer"})).await;
+    assert_eq!((r.status, r.json()["delivered"].as_i64()), (200, Some(0)));
+
+    let mut wa = ws(&s.addr, &ta).await;
+    let mut wb = ws(&s.addr, &tb).await;
+    let r = signal(tb.clone(), aid, json!({"kind": "offer", "sdp": "v=0..."})).await;
+    assert_eq!(r.json()["delivered"], 1);
+    let got = next_frame(&mut wa, "signal").await.unwrap();
+    assert_eq!(
+        got,
+        json!({"type": "signal", "file_id": fid, "from": bid, "data": {"kind": "offer", "sdp": "v=0..."}})
+    );
+    let r = signal(ta.clone(), bid, json!({"kind": "answer"})).await;
+    assert_eq!(r.json()["delivered"], 1);
+    assert_eq!(
+        next_frame(&mut wb, "signal").await.unwrap()["data"]["kind"],
+        "answer"
+    );
+
+    // Who may signal whom.
+    assert_eq!(
+        signal(tc.clone(), aid, json!({})).await.status,
+        404,
+        "outsider cannot see the file"
+    );
+    assert_eq!(
+        signal(tb.clone(), cid, json!({})).await.status,
+        403,
+        "a reader may only reach the sender"
+    );
+    assert_eq!(
+        signal(ta.clone(), cid, json!({})).await.status,
+        404,
+        "the sender cannot reach a non-reader"
+    );
+    assert_eq!(signal(ta.clone(), aid, json!({})).await.status, 400);
+    let big = "x".repeat(17 * 1024);
+    let r = post_json(
+        &s.addr,
+        &tb,
+        &format!("/api/files/{fid}/signal"),
+        &json!({"to": aid, "data": big}),
+    )
+    .await;
+    assert_eq!(r.status, 413);
+
+    // Signals never enter the event log (they carry network addresses).
+    let ana = s.store.user(aid).unwrap();
+    let log = serde_json::to_string(&s.store.events_since(&ana, 0, 10_000).unwrap()).unwrap();
+    assert!(!log.contains("v=0..."));
+
+    // Once the message is deleted, the file is gone for signalling too.
+    let mid = s.store.messages(&ana, ch, None, 10).unwrap()[0]["id"]
+        .as_i64()
+        .unwrap();
+    post_json(
+        &s.addr,
+        &ta,
+        &format!("/api/messages/{mid}/delete"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(signal(tb.clone(), aid, json!({})).await.status, 404);
+}

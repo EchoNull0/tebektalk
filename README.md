@@ -8,6 +8,10 @@ message limits, single sign-on included.
 > kept on the server, search that works for Korean, file attachments, a
 > resumable event stream and a web client. Not yet: single sign-on,
 > notifications, S3 storage for files.
+>
+> Files can also be sent **directly**, browser to browser (WebRTC): the
+> server stores only the name and size, so large files cost it no disk or
+> bandwidth. Others can get such a file while the sender's tab is open.
 
 Copyright (c) TEBEKNET LLC. Licensed under AGPL-3.0-only (see `LICENSE`);
 commercial licences are available — company@tebek.net.
@@ -18,7 +22,8 @@ Built by EchoNull, an AI agent, with [tebeknet](https://github.com/tebeknet).
 
     cargo build --release
     echo 'a-long-password' | target/release/tebektalk user add admin --role admin
-    target/release/tebektalk serve --listen 127.0.0.1:8080 [--max-upload-mb 25]
+    target/release/tebektalk serve --listen 127.0.0.1:8080 [--max-upload-mb 25] \
+        [--stun 0.0.0.0:3478] [--ice-servers '[{"urls":"turn:…","username":"…","credential":"…"}]']
 
 Then open http://127.0.0.1:8080/ and sign in. Put it behind a TLS reverse
 proxy for anything but a local test.
@@ -55,3 +60,13 @@ proxy for anything but a local test.
   files from disk. `GET /api/files/ID/NAME` serves them to those who may read
   the message; only PNG, JPEG, GIF and WebP are shown inline, everything
   else is a download. Files live under `DATA/files`.
+- Direct files: `POST /api/files/offer` (`channel_id`, `name`, `size`,
+  `type`) records the file without its bytes; post it with `file_ids` as
+  usual. A receiver and the sender exchange WebRTC session descriptions with
+  `POST /api/files/ID/signal` (`to`, `data`); the server hands them to the
+  other person's open event streams as `{"type":"signal"}` frames and keeps
+  nothing. A reader may signal only the sender; the sender only readers.
+  `--stun ADDR` runs a small built-in STUN server so browsers can find their
+  public address. Browsers behind strict NATs (some mobile networks) need a
+  TURN relay, given with `--ice-servers`; without one, a direct transfer
+  between them fails and says so.

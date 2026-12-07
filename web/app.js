@@ -74,6 +74,7 @@ async function start() {
   }
   S.me = st.me;
   S.limits = st.limits || {};
+  S.rtc = st.rtc || { ice_servers: [] };
   S.seq = st.seq;
   S.users = new Map(st.users.map((u) => [u.id, u]));
   S.channels = new Map(st.channels.map((c) => [c.id, c]));
@@ -134,6 +135,7 @@ function connect() {
     try { ev = JSON.parse(m.data); } catch (_) { return; }
     if (ev.type === "resync") { start(); return; }
     if (ev.type === "signed_out") { showLogin(); return; }
+    if (ev.type === "signal") { onSignal(ev); return; }
     if (ev.type !== "event") return;
     if (ev.seq <= S.seq) return; // already applied
     apply(ev);
@@ -459,6 +461,7 @@ function messageItem(m, extraClass, inThread) {
   if (m.id == null) return li; // not sent yet
   if (!m.deleted && m.files && m.files.length) {
     li.append(el("div", { class: "files" }, ...m.files.map((f) => {
+      if (f.storage === "p2p") return directFileItem(f);
       const url = `/api/files/${f.id}/${encodeURIComponent(f.name)}`;
       if (["image/png", "image/jpeg", "image/gif", "image/webp"].includes(f.type)) {
         return el("a", { href: url, target: "_blank", rel: "noopener", class: "image" },
@@ -581,7 +584,15 @@ async function send(channelId, root, body, nonce, li, files) {
   li.className = "pending";
   try {
     for (const f of files) {
-      if (f.id == null) f.id = await uploadFile(channelId, f.file);
+      if (f.id != null) continue;
+      if (f.direct) {
+        const o = await api("POST", "/api/files/offer",
+          { channel_id: channelId, name: f.file.name, size: f.file.size, type: f.file.type });
+        S.offered.set(o.id, f.file);
+        f.id = o.id;
+      } else {
+        f.id = await uploadFile(channelId, f.file);
+      }
     }
     const m = await api("POST", "/api/messages", {
       channel_id: channelId, thread_root: root, body, nonce, file_ids: files.map((f) => f.id),
@@ -606,21 +617,25 @@ function fmtSize(n) {
 function compose(form, input, list, scroller, target) {
   const picker = form.querySelector("input[type=file]");
   const chips = form.querySelector(".chosen");
+  const direct = form.querySelector("input.direct");
   let chosen = [];
+  // Direct (peer-to-peer) is the only way when the server keeps no files or
+  // a file is over its upload limit; otherwise it is a choice.
+  const mustBeDirect = () => S.limits.max_upload == null
+    || chosen.some((f) => f.size > S.limits.max_upload);
   const showChosen = () => {
     chips.replaceChildren(...chosen.map((f, i) => el("span", { class: "chip" },
       `${f.name} (${fmtSize(f.size)}) `,
       button("✕", "link", () => { chosen.splice(i, 1); showChosen(); }, `Remove ${f.name}`))));
     chips.hidden = chosen.length === 0;
+    direct.parentElement.hidden = chosen.length === 0;
+    if (mustBeDirect()) { direct.checked = true; direct.disabled = true; } else { direct.disabled = false; }
   };
   picker.addEventListener("change", () => {
-    // Checked here: a server refusing a too-large upload part-way shows up
-    // in the browser only as a broken connection.
-    const max = S.limits.max_upload;
-    const tooBig = [...picker.files].filter((f) => max != null && f.size > max);
-    if (max == null) alert("File uploads are not available on this server.");
-    else if (tooBig.length) alert(`Too large (limit ${fmtSize(max)}): ${tooBig.map((f) => f.name).join(", ")}`);
-    const ok = [...picker.files].filter((f) => max != null && f.size <= max);
+    const max = S.limits.max_p2p || Infinity;
+    const tooBig = [...picker.files].filter((f) => f.size > max);
+    if (tooBig.length) alert(`Too large (limit ${fmtSize(max)}): ${tooBig.map((f) => f.name).join(", ")}`);
+    const ok = [...picker.files].filter((f) => f.size <= max && f.size > 0);
     chosen = chosen.concat(ok).slice(0, S.limits.max_files || 10);
     picker.value = "";
     showChosen();
@@ -631,9 +646,11 @@ function compose(form, input, list, scroller, target) {
     const body = input.value;
     const t = target();
     if ((!body.trim() && !chosen.length) || !t) return;
-    const files = chosen.map((file) => ({ file, id: null }));
+    const isDirect = chosen.length > 0 && (direct.checked || mustBeDirect());
+    const files = chosen.map((file) => ({ file, id: null, direct: isDirect }));
     input.value = "";
     chosen = [];
+    direct.checked = false;
     showChosen();
     const shown = body.trim() ? body : files.map((f) => f.file.name).join(", ");
     const li = messageItem({ user_id: S.me.id, created_at: Date.now(), body: shown }, "pending");
@@ -701,6 +718,168 @@ function renderThread(toBottom) {
 }
 
 $("thread-close").addEventListener("click", closeThread);
+
+// ---------- direct (peer-to-peer) files ----------
+//
+// The bytes go from the sender's browser to the receiver's over a WebRTC
+// data channel; the server only passes the two session descriptions (see
+// /api/files/ID/signal) and stores the file's name and size. The sender's
+// tab must be open: the file lives only there (S.offered).
+
+S.offered = new Map(); // file id -> File, kept by this tab
+const pendingAnswers = new Map(); // transfer id -> resolve(data)
+const CHUNK = 64 * 1024;
+
+window.addEventListener("beforeunload", (ev) => {
+  if (S.offered.size) ev.preventDefault(); // others could no longer get them
+});
+
+function iceServers() {
+  const list = [...(S.rtc.ice_servers || [])];
+  if (S.rtc.stun_port) list.push({ urls: `stun:${location.hostname}:${S.rtc.stun_port}` });
+  return list;
+}
+
+// Whole descriptions, sent once candidates are gathered (no trickle: one
+// signal each way).
+function gathered(pc) {
+  return new Promise((resolve) => {
+    if (pc.iceGatheringState === "complete") return resolve();
+    const t = setTimeout(resolve, 4000);
+    pc.addEventListener("icegatheringstatechange", () => {
+      if (pc.iceGatheringState === "complete") { clearTimeout(t); resolve(); }
+    });
+  });
+}
+
+function signal(fileId, to, data) {
+  return api("POST", `/api/files/${fileId}/signal`, { to, data });
+}
+
+async function onSignal(ev) {
+  const d = ev.data || {};
+  if (d.kind === "answer" || d.kind === "gone") {
+    const resolve = pendingAnswers.get(d.xfer);
+    if (resolve) { pendingAnswers.delete(d.xfer); resolve(d); }
+    return;
+  }
+  if (d.kind !== "offer") return;
+  const file = S.offered.get(ev.file_id);
+  if (!file) { signal(ev.file_id, ev.from, { kind: "gone", xfer: d.xfer }).catch(() => {}); return; }
+  const pc = new RTCPeerConnection({ iceServers: iceServers() });
+  pc.ondatachannel = (e) => sendOver(e.channel, file, pc);
+  try {
+    await pc.setRemoteDescription({ type: "offer", sdp: d.sdp });
+    await pc.setLocalDescription(await pc.createAnswer());
+    await gathered(pc);
+    await signal(ev.file_id, ev.from, { kind: "answer", xfer: d.xfer, sdp: pc.localDescription.sdp });
+  } catch (_) {
+    pc.close();
+  }
+}
+
+function sendOver(dc, file, pc) {
+  dc.binaryType = "arraybuffer";
+  dc.bufferedAmountLowThreshold = 1024 * 1024;
+  const drained = () => new Promise((r) => {
+    if (dc.bufferedAmount <= dc.bufferedAmountLowThreshold) return r();
+    dc.addEventListener("bufferedamountlow", r, { once: true });
+  });
+  const start = async () => {
+    try {
+      dc.send(JSON.stringify({ size: file.size }));
+      for (let off = 0; off < file.size; off += CHUNK) {
+        if (dc.bufferedAmount > 4 * 1024 * 1024) await drained();
+        if (dc.readyState !== "open") return;
+        dc.send(await file.slice(off, off + CHUNK).arrayBuffer());
+      }
+      dc.send("done");
+    } catch (_) {
+      pc.close();
+    }
+  };
+  // A channel announced by the other side may already be open.
+  if (dc.readyState === "open") start(); else dc.onopen = start;
+  dc.onclose = () => pc.close();
+  setTimeout(() => { if (dc.readyState !== "open") pc.close(); }, 30000);
+}
+
+// Transfer status by file id; kept outside the DOM, which is redrawn when
+// other messages change.
+const fileStatus = new Map();
+
+async function receive(f) {
+  const say = (t) => {
+    fileStatus.set(f.id, t);
+    for (const n of document.querySelectorAll(`[data-file-status="${f.id}"]`)) n.textContent = t;
+  };
+  const pc = new RTCPeerConnection({ iceServers: iceServers() });
+  const dc = pc.createDataChannel("file", { ordered: true });
+  dc.binaryType = "arraybuffer";
+  const xfer = newNonce();
+  const parts = [];
+  let got = 0, expected = f.size, finished = false;
+  const done = new Promise((resolve, reject) => {
+    dc.onmessage = (e) => {
+      if (typeof e.data === "string") {
+        if (e.data === "done") { finished = true; resolve(); } else expected = JSON.parse(e.data).size;
+        return;
+      }
+      parts.push(e.data);
+      got += e.data.byteLength;
+      say(`Receiving… ${Math.floor((got / expected) * 100)}%`);
+    };
+    dc.onclose = () => { if (!finished) reject(new Error("the connection was closed")); };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "failed") reject(new Error("no direct connection could be made"));
+    };
+  });
+  done.catch(() => {}); // awaited below only once connected; failures before that are reported there
+  try {
+    say("Connecting…");
+    await pc.setLocalDescription(await pc.createOffer());
+    await gathered(pc);
+    const answered = new Promise((resolve) => {
+      pendingAnswers.set(xfer, resolve);
+      setTimeout(() => { if (pendingAnswers.delete(xfer)) resolve({ kind: "timeout" }); }, 15000);
+    });
+    const r = await signal(f.id, f.uploader, { kind: "offer", xfer, sdp: pc.localDescription.sdp });
+    if (!r.delivered) { pendingAnswers.delete(xfer); throw new Error(`${userName(f.uploader)} is not online now`); }
+    const a = await answered;
+    if (a.kind === "gone") throw new Error(`${userName(f.uploader)} no longer has this file open`);
+    if (a.kind !== "answer") throw new Error(`${userName(f.uploader)} did not answer`);
+    await pc.setRemoteDescription({ type: "answer", sdp: a.sdp });
+    await done;
+    if (got !== expected) throw new Error("the file arrived incomplete");
+    const url = URL.createObjectURL(new Blob(parts, { type: f.type }));
+    const a2 = el("a", { href: url, download: f.name });
+    document.body.append(a2);
+    a2.click();
+    a2.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    say("Received.");
+  } catch (e) {
+    say(`Not received: ${e.message}.`);
+  } finally {
+    pc.close();
+  }
+}
+
+function directFileItem(f) {
+  const status = el("span", { class: "status", role: "status", "data-file-status": String(f.id),
+    text: fileStatus.get(f.id) || "" });
+  const box = el("span", { class: "file direct" }, `⇄ ${f.name} `,
+    el("span", { class: "size", text: `${fmtSize(f.size)} · direct from ${userName(f.uploader)}` }), " ");
+  if (f.uploader === S.me.id) {
+    status.textContent = S.offered.has(f.id)
+      ? "Kept in this tab: others can get it while it stays open."
+      : "Not available: it was only in the tab you sent it from.";
+  } else {
+    box.append(button("Get", "link get", () => receive(f)));
+  }
+  box.append(" ", status);
+  return box;
+}
 
 // ---------- search ----------
 

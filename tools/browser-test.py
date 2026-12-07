@@ -13,6 +13,7 @@ from playwright.sync_api import expect, sync_playwright
 
 binary, work = sys.argv[1], sys.argv[2]
 PORT = 18384
+STUN_PORT = 18478
 BASE = f"http://127.0.0.1:{PORT}"
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
@@ -30,7 +31,8 @@ def run(args, stdin=None):
 
 
 def serve():
-    p = subprocess.Popen([binary, "serve", "--data", work, "--listen", f"127.0.0.1:{PORT}"],
+    p = subprocess.Popen([binary, "serve", "--data", work, "--listen", f"127.0.0.1:{PORT}",
+                          "--stun", f"127.0.0.1:{STUN_PORT}"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(100):
         try:
@@ -67,7 +69,9 @@ def sign_in(page, name, password="password-123"):
 
 try:
     with sync_playwright() as pw:
-        browser = pw.chromium.launch()
+        # Local addresses instead of mDNS names, which a CI runner may not
+        # resolve; the STUN server still adds its own candidate.
+        browser = pw.chromium.launch(args=["--disable-features=WebRtcHideLocalIpsWithMdns"])
         a = browser.new_context().new_page()
         b = browser.new_context().new_page()
         errors = []
@@ -298,6 +302,48 @@ try:
         check("the other file downloads with its name and bytes",
               dl.value.suggested_filename == "회의록 1.txt" and open(path, "rb").read() == "회의록 내용".encode())
         expect(a.locator("#composer .chip")).to_have_count(0, timeout=T)
+
+        # the built-in STUN server answers a real Binding request
+        import socket, struct
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(2)
+        txid = os.urandom(12)
+        sock.sendto(struct.pack("!HHI", 1, 0, 0x2112A442) + txid, ("127.0.0.1", STUN_PORT))
+        resp, _ = sock.recvfrom(100)
+        port = struct.unpack("!H", resp[26:28])[0] ^ 0x2112
+        ip = bytes(x ^ y for x, y in zip(resp[28:32], struct.pack("!I", 0x2112A442)))
+        check("STUN tells the client its address", resp[:2] == b"\x01\x01" and resp[8:20] == txid
+              and port == sock.getsockname()[1] and ip == bytes([127, 0, 0, 1]))
+
+        # direct file: not stored on the server, sent browser to browser
+        def stored():
+            return sum(len(fs) for d, _, fs in os.walk(os.path.join(work, "files"))
+                       if os.path.basename(d) != "tmp")
+        stored_before = stored()
+        big = os.urandom(3 * 1024 * 1024 + 123)
+        a.set_input_files("#composer input[type=file]", files=[
+            {"name": "직접.bin", "mimeType": "application/octet-stream", "buffer": big}])
+        a.check("#composer input.direct")
+        a.fill("#compose", "직접 보냅니다")
+        a.press("#compose", "Enter")
+        mine = a.locator("#messages li", has=a.locator(".body", has_text="직접 보냅니다"))
+        expect(mine.locator(".file.direct .status")).to_contain_text("Kept in this tab", timeout=T)
+        check("nothing was stored on the server", stored() == stored_before)
+        theirs = b.locator("#messages li", has=b.locator(".body", has_text="직접 보냅니다"))
+        expect(theirs.locator("button.get")).to_be_visible(timeout=T)
+        with b.expect_download(timeout=30000) as dl:
+            theirs.locator("button.get").click()
+        got = open(dl.value.path(), "rb").read()
+        check("a direct file arrives whole, browser to browser",
+              dl.value.suggested_filename == "직접.bin" and got == big)
+        expect(theirs.locator(".file.direct .status")).to_have_text("Received.", timeout=T)
+        # The file lived only in ana's tab; after a reload it is gone.
+        a.reload()
+        expect(a.locator("#me")).to_have_text("Ana Kim", timeout=T)
+        a.wait_for_timeout(1500)  # stream connected again
+        theirs.locator("button.get").click()
+        expect(theirs.locator(".file.direct .status")).to_contain_text("no longer has this file open", timeout=20000)
+        check("once the sender's tab is gone, the receiver is told so", True)
 
         # sign out ends the session for the stream too
         b.click("#logout")

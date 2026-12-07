@@ -58,6 +58,9 @@ label.attach { cursor: pointer; font-size: 1.2em; padding: .2em; }
 .files img { max-width: 320px; max-height: 240px; border-radius: 6px; border: 1px solid #e3e5e8; display: block; }
 .files a.file { border: 1px solid #e3e5e8; border-radius: 6px; padding: .3em .6em; text-decoration: none; color: inherit; }
 .files .size { color: #8a909b; font-size: .85em; }
+.files .file.direct { border: 1px dashed #b9bec7; border-radius: 6px; padding: .3em .6em; }
+.files .status { color: #6b717c; font-size: .85em; }
+.direct-opt { flex-basis: 100%; font-size: .85em; color: #4a4f58; }
 #composer textarea, #thread-composer textarea { flex: 1; resize: vertical; }
 #app.thread-open { grid-template-columns: 16em 1fr 24em; }
 #search-form { margin-left: auto; }

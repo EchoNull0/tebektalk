@@ -88,6 +88,7 @@ pub fn same_origin(origin: Option<&str>, host: Option<&str>) -> bool {
 pub struct Api {
     pub store: Arc<Store>,
     pub limiter: crate::limit::Limiter,
+    pub hub: Arc<crate::signal::Hub>,
 }
 
 impl Api {
@@ -241,6 +242,28 @@ impl Api {
                 self.store
                     .search(&user, &q, channel, before, limit)
                     .map(|v| (200, json!({"results": v})))
+            }
+            (["api", "files", "offer"], "POST") => {
+                let channel = body["channel_id"].as_i64().unwrap_or(0);
+                let name = body["name"].as_str().unwrap_or("");
+                let size = body["size"].as_i64().unwrap_or(0);
+                let mime = crate::files::clean_mime(body["type"].as_str());
+                self.store
+                    .offer_file(&user, channel, name, size, &mime)
+                    .map(|f| (201, f))
+            }
+            (["api", "files", id, "signal"], "POST") => {
+                let id = parse_id(id);
+                let to = body["to"].as_i64().unwrap_or(0);
+                if body["data"].to_string().len() > 16 * 1024 {
+                    return Response::error(413, "data: at most 16 KB");
+                }
+                self.store.may_signal(&user, id, to).map(|_| {
+                    let msg = json!({"type": "signal", "file_id": id, "from": user.id,
+                                     "data": body["data"]});
+                    let delivered = self.hub.send(to, &msg.to_string());
+                    (200, json!({"delivered": delivered}))
+                })
             }
             (["api", "messages", id, "thread"], "GET") => {
                 self.store.thread(&user, parse_id(id)).map(|t| (200, t))

@@ -38,6 +38,7 @@ impl App {
             api: Api {
                 store,
                 limiter: crate::limit::Limiter::default(),
+                hub: Arc::new(crate::signal::Hub::default()),
             },
         })
     }
@@ -235,9 +236,22 @@ async fn download(app: Arc<App>, r: Request) -> HyperResponse {
         .unwrap_or(0);
     let store = app.store().clone();
     let found = tokio::task::spawn_blocking(move || store.file_for_reader(&user, id)).await;
-    let Ok(Ok((key, name, mime, size))) = found else {
+    let Ok(Ok(info)) = found else {
         return err(404, "not found");
     };
+    if info.storage != "disk" {
+        return err(
+            404,
+            "this file is sent directly by its sender, not stored here",
+        );
+    }
+    let crate::store::FileInfo {
+        key,
+        name,
+        mime,
+        size,
+        ..
+    } = info;
     let Some(path) = files.path(&key) else {
         return err(404, "not found");
     };
@@ -358,6 +372,8 @@ async fn stream_events<S>(
     if send(&mut ws, hello.to_string()).await.is_err() {
         return;
     }
+    let hub = app.api.hub.clone();
+    let mut signals = hub.register(user.id);
     let user = Arc::new(user);
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await;
@@ -387,6 +403,11 @@ async fn stream_events<S>(
                         }
                     }
                     if !full { break; }
+                }
+            }
+            Some(sig) = signals.rx.recv() => {
+                if send(&mut ws, sig).await.is_err() {
+                    return;
                 }
             }
             incoming = ws.next() => {

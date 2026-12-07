@@ -13,13 +13,16 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use tokio::sync::watch;
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 pub const MAX_BODY_CHARS: usize = 8000;
 pub const MAX_DM_MEMBERS: usize = 8;
 /// Distinct reactions on one message.
 pub const MAX_REACTIONS: usize = 24;
 pub const MAX_THREAD_REPLIES: usize = 1000;
 pub const MAX_FILES_PER_MESSAGE: usize = 10;
+/// Largest file offered peer to peer (the bytes never reach the server; the
+/// limit only keeps the declared size sane for receiving browsers).
+pub const MAX_P2P_SIZE: i64 = 4 * 1024 * 1024 * 1024;
 /// Uploaded files not attached to a message within this time are removed.
 pub const PENDING_FILE_SECS: i64 = 24 * 3600;
 /// Names that mention everyone in the channel; no user may take them.
@@ -91,6 +94,19 @@ pub struct Store {
     conn: Mutex<Connection>,
     latest: watch::Sender<i64>,
     files: std::sync::OnceLock<crate::files::Files>,
+    rtc: std::sync::OnceLock<Value>,
+}
+
+/// What is known about a file a reader asked for.
+#[derive(Debug)]
+pub struct FileInfo {
+    pub key: String,
+    pub name: String,
+    pub mime: String,
+    pub size: i64,
+    pub uploader: i64,
+    /// "disk": bytes on this server; "p2p": only in the sender's browser.
+    pub storage: String,
 }
 
 pub fn valid_user_name(n: &str) -> bool {
@@ -132,6 +148,7 @@ impl Store {
             conn: Mutex::new(conn),
             latest,
             files: std::sync::OnceLock::new(),
+            rtc: std::sync::OnceLock::new(),
         })
     }
 
@@ -142,6 +159,12 @@ impl Store {
 
     pub fn files(&self) -> Option<&crate::files::Files> {
         self.files.get()
+    }
+
+    /// WebRTC settings handed to clients for peer-to-peer files: `iceServers`
+    /// and the port of the built-in STUN server, if any.
+    pub fn set_rtc(&self, v: Value) {
+        let _ = self.rtc.set(v);
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -756,6 +779,63 @@ impl Store {
         Ok(v)
     }
 
+    /// Announces a file that stays in the actor's browser and is sent peer to
+    /// peer to whoever asks. Only its name, size and type are stored.
+    pub fn offer_file(
+        &self,
+        actor: &User,
+        channel_id: i64,
+        name: &str,
+        size: i64,
+        mime: &str,
+    ) -> Result<Value> {
+        if !(1..=MAX_P2P_SIZE).contains(&size) {
+            return Err(Error::Invalid(format!("size: 1 to {MAX_P2P_SIZE} bytes")));
+        }
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        self.check_can_upload_in(&tx, actor, channel_id)?;
+        tx.execute(
+            "INSERT INTO files (key, uploader, channel_id, name, size, mime, created_at, storage)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'p2p')",
+            params![
+                random_token(),
+                actor.id,
+                channel_id,
+                clean_file_name(name),
+                size,
+                mime,
+                now()
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        let v = file_json(&tx, id)?;
+        tx.commit()?;
+        Ok(v)
+    }
+
+    /// Whether `actor` may pass a WebRTC signal about peer-to-peer file `id`
+    /// to user `to`: a reader may reach the sender, and the sender may
+    /// answer anyone who may read the file.
+    pub fn may_signal(&self, actor: &User, id: i64, to: i64) -> Result<()> {
+        let f = self.file_for_reader(actor, id)?;
+        if f.storage != "p2p" {
+            return Err(Error::Invalid("not a peer-to-peer file".to_string()));
+        }
+        if to == actor.id {
+            return Err(Error::Invalid("to: someone else".to_string()));
+        }
+        if actor.id == f.uploader {
+            let target = self.user(to)?;
+            self.file_for_reader(&target, id)?;
+            Ok(())
+        } else if to == f.uploader {
+            Ok(())
+        } else {
+            Err(Error::Forbidden)
+        }
+    }
+
     /// Checked before an upload is accepted, so nothing is stored for
     /// someone who could not post it.
     pub fn can_upload_in(&self, actor: &User, channel_id: i64) -> Result<()> {
@@ -774,29 +854,32 @@ impl Store {
     /// The stored key, name, type and size of a file the actor may read:
     /// attached to a message they can read (and not deleted), or their own
     /// unattached upload.
-    pub fn file_for_reader(&self, actor: &User, id: i64) -> Result<(String, String, String, i64)> {
+    pub fn file_for_reader(&self, actor: &User, id: i64) -> Result<FileInfo> {
         let c = self.lock();
-        let row: Option<(String, String, String, i64, i64, Option<i64>)> = c
+        let row: Option<(FileInfo, Option<i64>)> = c
             .query_row(
-                "SELECT key, name, mime, size, uploader, message_id FROM files WHERE id = ?1",
+                "SELECT key, name, mime, size, uploader, storage, message_id FROM files WHERE id = ?1",
                 [id],
                 |r| {
                     Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
+                        FileInfo {
+                            key: r.get(0)?,
+                            name: r.get(1)?,
+                            mime: r.get(2)?,
+                            size: r.get(3)?,
+                            uploader: r.get(4)?,
+                            storage: r.get(5)?,
+                        },
+                        r.get(6)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((key, name, mime, size, uploader, message)) = row else {
+        let Some((info, message)) = row else {
             return Err(Error::NotFound);
         };
         match message {
-            None if uploader == actor.id => {}
+            None if info.uploader == actor.id => {}
             None => return Err(Error::NotFound),
             Some(mid) => {
                 if readable_message(&c, actor, mid)?.deleted {
@@ -804,7 +887,7 @@ impl Store {
                 }
             }
         }
-        Ok((key, name, mime, size))
+        Ok(info)
     }
 
     /// Removes uploads never attached to a message within `max_age_secs`.
@@ -974,9 +1057,16 @@ impl Store {
             .map(|u| u.map(|u| u.json()))
             .collect::<std::result::Result<_, _>>()?;
         let max_upload = self.files().map(|f| f.max_upload);
+        let rtc = self
+            .rtc
+            .get()
+            .cloned()
+            .unwrap_or_else(|| json!({"ice_servers": []}));
         Ok(
             json!({"seq": seq, "me": actor.json(), "channels": channels, "users": users,
-                  "limits": {"max_upload": max_upload, "max_files": MAX_FILES_PER_MESSAGE}}),
+                  "limits": {"max_upload": max_upload, "max_files": MAX_FILES_PER_MESSAGE,
+                             "max_p2p": MAX_P2P_SIZE},
+                  "rtc": rtc}),
         )
     }
 
@@ -1213,6 +1303,16 @@ fn migrate(c: &Connection) -> Result<()> {
             COMMIT;",
         )?;
     }
+    if v < 5 {
+        // Files that stay in the sender's browser (peer to peer).
+        c.execute_batch(
+            "BEGIN;
+            ALTER TABLE files ADD COLUMN storage TEXT NOT NULL DEFAULT 'disk'
+                CHECK (storage IN ('disk', 'p2p'));
+            UPDATE meta SET value = '5' WHERE key = 'schema_version';
+            COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -1240,12 +1340,13 @@ pub fn clean_file_name(name: &str) -> String {
 
 fn file_json(c: &Connection, id: i64) -> Result<Value> {
     Ok(c.query_row(
-        "SELECT id, name, size, mime FROM files WHERE id = ?1",
+        "SELECT id, name, size, mime, storage, uploader FROM files WHERE id = ?1",
         [id],
         |r| {
             Ok(
                 json!({"id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?,
-                      "size": r.get::<_, i64>(2)?, "type": r.get::<_, String>(3)?}),
+                      "size": r.get::<_, i64>(2)?, "type": r.get::<_, String>(3)?,
+                      "storage": r.get::<_, String>(4)?, "uploader": r.get::<_, i64>(5)?}),
             )
         },
     )?)
