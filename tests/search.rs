@@ -93,6 +93,10 @@ fn index_agrees_with_a_substring_check() {
         let body = words.join(" ");
         let (m, _) = s.post_message(&ana, ch, &body, None).unwrap();
         bodies.push((m["id"].as_i64().unwrap(), body));
+        // Background upkeep runs between posts, a step at a time.
+        if bodies.len().is_multiple_of(40) {
+            s.search_merge_step(8).unwrap();
+        }
     }
     // Some edits and deletions: the index must follow them.
     for i in (0..bodies.len()).step_by(7) {
@@ -106,8 +110,17 @@ fn index_agrees_with_a_substring_check() {
             bodies[i].1.clear();
         }
     }
+    // Half the queries on a partly merged index, half after upkeep is done.
+    let mut steps = 0;
     let mut checked = 0;
-    for _ in 0..400 {
+    for round in 0..400 {
+        if round == 200 {
+            while s.search_merge_step(32).unwrap() {
+                steps += 1;
+            }
+            assert!(steps > 0, "upkeep found nothing to merge");
+            assert!(!s.search_merge_step(32).unwrap());
+        }
         // A substring of 2-5 characters from a word of some message.
         let (_, body) = &bodies[(rng.next() % bodies.len() as u64) as usize];
         let words = words_of(body);

@@ -2,12 +2,14 @@
 //!
 //! Commands are plain HTTP requests handled by `Api` on blocking threads.
 //! `GET /api/ws?since=N` upgrades to a WebSocket that streams events after N.
-//! A stream does not keep its own queue: it reads the next batch from the
-//! event log whenever the log grows, so a slow client costs no memory beyond
-//! one batch, and resuming after a disconnect uses the same code path.
+//! Live events come from one shared feed: a single task reads each new batch
+//! of the log once, with each channel's members, and every stream filters it
+//! in memory (no database read per connection per message). A stream that
+//! falls behind the feed, or resumes after a disconnect, catches up from the
+//! log itself; the feed keeps only a bounded number of recent batches.
 
 use crate::api::{Api, Request, Response, query_param, same_origin, session_token};
-use crate::store::{Store, User};
+use crate::store::{FeedEvent, Store, User};
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
@@ -27,9 +29,14 @@ const BATCH: usize = 500;
 const PING_EVERY: Duration = Duration::from_secs(30);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_LIMIT: Duration = Duration::from_secs(75);
+/// Batches the live feed keeps for streams that are a little behind.
+const FEED_BACKLOG: usize = 256;
+
+type Feed = tokio::sync::broadcast::Sender<Arc<Vec<FeedEvent>>>;
 
 pub struct App {
     pub api: Api,
+    feed: std::sync::OnceLock<Feed>,
 }
 
 impl App {
@@ -43,14 +50,51 @@ impl App {
                 oidc: std::sync::OnceLock::new(),
                 push: std::sync::OnceLock::new(),
             },
+            feed: std::sync::OnceLock::new(),
         })
     }
     fn store(&self) -> &Arc<Store> {
         &self.api.store
     }
+
+    /// The shared live feed, started on first use (inside the runtime).
+    fn feed(&self) -> &Feed {
+        self.feed.get_or_init(|| {
+            let (tx, _) = tokio::sync::broadcast::channel(FEED_BACKLOG);
+            let store = self.store().clone();
+            let out = tx.clone();
+            tokio::spawn(async move {
+                let mut rx = store.subscribe();
+                let mut cursor = store.latest_seq();
+                rx.mark_changed();
+                while rx.changed().await.is_ok() {
+                    loop {
+                        let s = store.clone();
+                        let batch =
+                            match tokio::task::spawn_blocking(move || s.feed_after(cursor, BATCH))
+                                .await
+                            {
+                                Ok(Ok(b)) => b,
+                                // Database trouble: try again on the next change.
+                                _ => break,
+                            };
+                        let Some(last) = batch.last() else { break };
+                        cursor = last.seq;
+                        let full = batch.len() == BATCH;
+                        let _ = out.send(Arc::new(batch));
+                        if !full {
+                            break;
+                        }
+                    }
+                }
+            });
+            tx
+        })
+    }
 }
 
 pub async fn serve(listener: TcpListener, app: Arc<App>) {
+    tokio::spawn(search_upkeep(app.store().clone()));
     let mut shutdown = Box::pin(tokio::signal::ctrl_c());
     loop {
         let (stream, peer) = tokio::select! {
@@ -70,6 +114,26 @@ pub async fn serve(listener: TcpListener, app: Arc<App>) {
                 .with_upgrades()
                 .await;
         });
+    }
+}
+
+/// Pages merged per search index step: small enough that a post waits at
+/// most a few milliseconds behind one.
+const MERGE_PAGES: u32 = 32;
+
+/// Keeps the search index merged, a small step at a time, so posting never
+/// does a large merge itself.
+async fn search_upkeep(store: Arc<Store>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tick.tick().await;
+        loop {
+            let s = store.clone();
+            match tokio::task::spawn_blocking(move || s.search_merge_step(MERGE_PAGES)).await {
+                Ok(Ok(true)) => tokio::task::yield_now().await,
+                _ => break,
+            }
+        }
     }
 }
 
@@ -467,8 +531,9 @@ async fn stream_events<S>(
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let store = app.store().clone();
-    let mut rx = store.subscribe();
-    rx.mark_changed();
+    // Subscribe before reading the log: whatever commits after the catch-up
+    // read is published to the feed after this point.
+    let mut feed = app.feed().subscribe();
     let mut cursor = since.unwrap_or_else(|| store.latest_seq());
     let hello = serde_json::json!({"type": "hello", "seq": cursor, "user_id": user.id});
     if send(&mut ws, hello.to_string()).await.is_err() {
@@ -476,37 +541,36 @@ async fn stream_events<S>(
     }
     let hub = app.api.hub.clone();
     let mut signals = hub.register(user.id);
+    let guest = user.role == crate::store::Role::Guest;
     let user = Arc::new(user);
+    if catch_up(&store, &mut ws, &user, &mut cursor).await.is_err() {
+        return;
+    }
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await;
     let mut last_heard = tokio::time::Instant::now();
     loop {
         tokio::select! {
-            changed = rx.changed() => {
-                if changed.is_err() { return; }
-                // Drain everything visible up to now, one batch at a time.
-                loop {
-                    let (s, u) = (store.clone(), user.clone());
-                    let batch = tokio::task::spawn_blocking(move || s.events_since(&u, cursor, BATCH)).await;
-                    let events = match batch {
-                        Ok(Ok(ev)) => ev,
-                        Ok(Err(_resync)) => {
-                            let _ = send(&mut ws, r#"{"type":"resync"}"#.to_string()).await;
-                            let _ = ws.close(None).await;
-                            return;
+            batch = feed.recv() => match batch {
+                Ok(batch) => {
+                    for ev in batch.iter() {
+                        if ev.seq <= cursor {
+                            continue;
                         }
-                        Err(_) => return,
-                    };
-                    let full = events.len() == BATCH;
-                    for ev in events {
-                        cursor = ev["seq"].as_i64().unwrap_or(cursor);
-                        if send(&mut ws, ev.to_string()).await.is_err() {
+                        cursor = ev.seq;
+                        if ev.visible_to(user.id, guest) && send(&mut ws, ev.text.clone()).await.is_err() {
                             return; // slow or gone: the client resumes from its last seq
                         }
                     }
-                    if !full { break; }
                 }
-            }
+                // Fell behind the feed's backlog: read the log instead.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if catch_up(&store, &mut ws, &user, &mut cursor).await.is_err() {
+                        return;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            },
             Some(sig) = signals.rx.recv() => {
                 if send(&mut ws, sig).await.is_err() {
                     return;
@@ -535,6 +599,40 @@ async fn stream_events<S>(
                     return;
                 }
             }
+        }
+    }
+}
+
+/// Sends everything visible after `cursor` from the log itself, batch by
+/// batch, and moves the cursor to where the log was read up to.
+async fn catch_up<S>(
+    store: &Arc<Store>,
+    ws: &mut WebSocketStream<S>,
+    user: &Arc<User>,
+    cursor: &mut i64,
+) -> Result<(), ()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    loop {
+        let (s, u, from) = (store.clone(), user.clone(), *cursor);
+        let (events, upto) =
+            match tokio::task::spawn_blocking(move || s.events_since_upto(&u, from, BATCH)).await {
+                Ok(Ok(x)) => x,
+                Ok(Err(_resync)) => {
+                    let _ = send(ws, r#"{"type":"resync"}"#.to_string()).await;
+                    let _ = ws.close(None).await;
+                    return Err(());
+                }
+                Err(_) => return Err(()),
+            };
+        let full = events.len() == BATCH;
+        for ev in events {
+            send(ws, ev.to_string()).await?;
+        }
+        *cursor = upto;
+        if !full {
+            return Ok(());
         }
     }
 }

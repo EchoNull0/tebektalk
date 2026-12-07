@@ -1237,3 +1237,68 @@ fn mention_parsing() {
         (vec!["ana".to_string(), "ana.".to_string()], false)
     );
 }
+
+/// A stream that stops reading falls behind the shared live feed; it must
+/// catch up from the log with nothing lost, repeated, or out of order, and
+/// still see only its own channels.
+#[tokio::test]
+async fn a_stream_far_behind_the_live_feed_catches_up_from_the_log() {
+    let s = start().await;
+    add_user(&s.store, "ana", Role::Member);
+    add_user(&s.store, "ben", Role::Member);
+    let (ta, _) = login(&s.addr, "ana").await;
+    let (tb, _) = login(&s.addr, "ben").await;
+    let shared = new_channel(&s.addr, &ta, "shared", false).await;
+    let hidden = new_channel(&s.addr, &ta, "hidden", true).await;
+    let (st, _, _) = http(
+        &s.addr,
+        "POST",
+        &format!("/api/channels/{shared}/join"),
+        Some(&tb),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200);
+    let ana = s.store.user_by_name("ana").unwrap().unwrap();
+
+    let mut ws = connect(&s.addr, &tb, None).await;
+    assert_eq!(next_json(&mut ws).await.unwrap()["type"], "hello");
+    // Big messages fill the socket, so the server side of this stream stalls
+    // while the feed moves on by one batch per message.
+    let filler = "x".repeat(7000);
+    let mut want = Vec::new();
+    for i in 0..600 {
+        let (ch, body) = if i % 3 == 2 {
+            (hidden, format!("secret {i}"))
+        } else {
+            want.push(format!("m{i} {filler}"));
+            (shared, format!("m{i} {filler}"))
+        };
+        s.store.post_message(&ana, ch, &body, None).unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let mut got = Vec::new();
+    let mut last = 0;
+    while got.len() < want.len() {
+        let Some(ev) = next_json(&mut ws).await else {
+            break;
+        };
+        if ev["kind"] != "message_posted" {
+            continue;
+        }
+        let seq = ev["seq"].as_i64().unwrap();
+        assert!(seq > last, "seq goes forward");
+        last = seq;
+        assert_eq!(ev["channel_id"], shared, "only channels ben is in");
+        got.push(ev["data"]["body"].as_str().unwrap().to_string());
+    }
+    assert_eq!(got.len(), want.len());
+    assert!(got == want, "every visible message once, in order");
+    assert!(
+        drain(&mut ws, 300)
+            .await
+            .iter()
+            .all(|e| e["kind"] != "message_posted")
+    );
+}

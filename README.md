@@ -103,7 +103,8 @@ proxy for anything but a local test.
   Mozilla, Apple, Microsoft) sees only ciphertext; with `--push-preview off`
   it does not even carry the sender or text, just "new message". The
   server's VAPID key is made on first start and kept in the database; give
-  `--push-subject mailto:ops@example.com` (or it uses `--public-url`) so push
+  `--push-subject mailto:ops@example.com` (or it uses `--public-url` when that
+  is https) so push
   services can reach the operator. Browsers allow notifications only over
   HTTPS (or on `localhost`). `--no-push` turns the feature off. API:
   `GET /api/push`, `POST /api/push/subscribe` (the browser's

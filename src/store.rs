@@ -9,11 +9,12 @@
 use crate::util::{now, now_ms, random_token, token_hash};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::watch;
 
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 /// Push subscriptions kept per user (browsers and devices); the oldest go.
 pub const MAX_PUSH_SUBS: i64 = 10;
 pub const MAX_BODY_CHARS: usize = 8000;
@@ -91,6 +92,25 @@ impl User {
 /// What a resuming client gets when its position cannot be continued.
 #[derive(Debug, PartialEq)]
 pub struct Resync;
+
+/// One event of the shared live feed. `readers`: the channel's members when
+/// the feed read it (None for events without a channel).
+pub struct FeedEvent {
+    pub seq: i64,
+    pub target_user: Option<i64>,
+    pub all_users: bool,
+    pub readers: Option<Arc<HashSet<i64>>>,
+    pub text: String,
+}
+
+impl FeedEvent {
+    /// The rule of `events_since`, decided in memory.
+    pub fn visible_to(&self, user: i64, guest: bool) -> bool {
+        self.target_user == Some(user)
+            || (self.all_users && !guest)
+            || self.readers.as_ref().is_some_and(|r| r.contains(&user))
+    }
+}
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -1435,6 +1455,104 @@ impl Store {
             .map_err(|_| Resync)
     }
 
+    /// Like `events_since`, and also how far the log was scanned: a stream can
+    /// move its cursor past events it may not see and not scan them again.
+    pub fn events_since_upto(
+        &self,
+        user: &User,
+        since: i64,
+        limit: usize,
+    ) -> std::result::Result<(Vec<Value>, i64), Resync> {
+        // The head is read first: anything committed later has a higher seq
+        // and is either in this read or comes after `upto`.
+        let head = current_seq(&self.lock()).map_err(|_| Resync)?;
+        let events = self.events_since(user, since, limit)?;
+        let last = events
+            .last()
+            .and_then(|e| e["seq"].as_i64())
+            .unwrap_or(since);
+        let upto = if events.len() == limit {
+            last
+        } else {
+            head.max(last).max(since)
+        };
+        Ok((events, upto))
+    }
+
+    /// Every event after `since`, for the shared live feed: rendered once, with
+    /// who may see it decided now (the same rule as `events_since`, which a
+    /// stream uses to catch up).
+    pub fn feed_after(&self, since: i64, limit: usize) -> Result<Vec<FeedEvent>> {
+        let c = self.lock();
+        let mut st = c.prepare_cached(
+            "SELECT seq, kind, channel_id, target_user, all_users, data FROM events
+             WHERE seq > ?1 ORDER BY seq LIMIT ?2",
+        )?;
+        type Row = (i64, String, Option<i64>, Option<i64>, bool, String);
+        let rows: Vec<Row> = st
+            .query_map(params![since, limit as i64], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut members: HashMap<i64, Arc<HashSet<i64>>> = HashMap::new();
+        let mut out = Vec::with_capacity(rows.len());
+        for (seq, kind, channel_id, target_user, all_users, data) in rows {
+            let readers = match channel_id {
+                Some(ch) => Some(match members.get(&ch) {
+                    Some(m) => m.clone(),
+                    None => {
+                        let mut st =
+                            c.prepare_cached("SELECT user_id FROM members WHERE channel_id = ?1")?;
+                        let m: HashSet<i64> = st
+                            .query_map([ch], |r| r.get(0))?
+                            .collect::<std::result::Result<_, _>>()?;
+                        let m = Arc::new(m);
+                        members.insert(ch, m.clone());
+                        m
+                    }
+                }),
+                None => None,
+            };
+            let text = json!({
+                "type": "event",
+                "seq": seq,
+                "kind": kind,
+                "channel_id": channel_id,
+                "data": serde_json::from_str::<Value>(&data).unwrap_or(Value::Null),
+            })
+            .to_string();
+            out.push(FeedEvent {
+                seq,
+                target_user,
+                all_users,
+                readers,
+                text,
+            });
+        }
+        Ok(out)
+    }
+
+    /// One small step of search index upkeep: merges up to `pages` pages of
+    /// index segments. Returns whether there was work, so a caller repeats
+    /// until there is none (the store is free between steps).
+    pub fn search_merge_step(&self, pages: u32) -> Result<bool> {
+        let c = self.lock();
+        let before = c.total_changes();
+        c.execute(
+            "INSERT INTO search (search, rank) VALUES ('merge', ?1)",
+            [pages],
+        )?;
+        // FTS5: fewer than two changes means the merge found nothing to do.
+        Ok(c.total_changes() - before >= 2)
+    }
+
     /// The seq of the last event that `events_since` would scan up to; used by
     /// streams to know where they are even when nothing visible happened.
     pub fn latest_seq(&self) -> i64 {
@@ -1704,6 +1822,18 @@ fn migrate(c: &Connection) -> Result<()> {
                 created_at INTEGER NOT NULL
             );
             UPDATE meta SET value = '9' WHERE key = 'schema_version';
+            COMMIT;",
+        )?;
+    }
+    if v < 10 {
+        // The search index is merged in the background in small steps
+        // (`search_merge_step`), not inside the posting transaction: an
+        // automatic merge of large segments held the store for hundreds of
+        // milliseconds once the index held ~100k messages.
+        c.execute_batch(
+            "BEGIN;
+            INSERT INTO search (search, rank) VALUES ('automerge', 0);
+            UPDATE meta SET value = '10' WHERE key = 'schema_version';
             COMMIT;",
         )?;
     }
