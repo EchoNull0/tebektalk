@@ -199,6 +199,7 @@ impl Api {
                 return r;
             }
             (["api", "state"], "GET") => self.store.state(&user).map(|v| (200, v)),
+            (["api", "rtc"], "GET") => Ok((200, self.store.rtc_for(&user))),
             (["api", "users"], "POST") => self.create_user(&user, &body),
             (["api", "channels"], "POST") => {
                 let name = body["name"].as_str().unwrap_or("");

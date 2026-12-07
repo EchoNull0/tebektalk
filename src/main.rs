@@ -9,6 +9,8 @@ const USAGE: &str = "usage:
                       (without either, only a loopback --listen address is allowed)
                   [--trusted-proxies CIDRS]   (proxies whose X-Forwarded-For names the client)
                   [--stun UDP-ADDR] [--ice-servers JSON]
+                  [--turn URLS [--turn-ttl SECONDS]]   (short-lived credentials signed
+                      with TEBEKTALK_TURN_SECRET, coturn use-auth-secret; ttl 12 hours)
                   [--avatar-kit DIR]   (face tracking for avatars; tools/fetch-avatar-kit.sh)
                   [--inquiry-email TO --inquiry-from FROM [--inquiry-scenario FILE]
                    [--widget-origins ORIGINS]]   (SMTP server in TEBEKTALK_SMTP)
@@ -359,6 +361,17 @@ fn main() {
             let store = open_store(&args);
             let (rtc, stun) = rtc_config(&args);
             store.set_rtc(rtc);
+            if let Some(urls) = opt(&args, "--turn") {
+                let secret = std::env::var("TEBEKTALK_TURN_SECRET").unwrap_or_else(|_| {
+                    die("--turn: put the relay's shared secret in TEBEKTALK_TURN_SECRET")
+                });
+                let ttl = opt(&args, "--turn-ttl")
+                    .map(|t| t.parse().unwrap_or_else(|_| die("--turn-ttl: seconds")))
+                    .unwrap_or(tebektalk::turn::DEFAULT_TTL);
+                store.set_turn(
+                    tebektalk::turn::Turn::new(&urls, &secret, ttl).unwrap_or_else(|e| die(&e)),
+                );
+            }
             let listen = opt(&args, "--listen").unwrap_or_else(|| "127.0.0.1:8080".into());
             let tls_files = tls_options(&args, &listen);
             let app = tebektalk::server::App::new(store.clone());

@@ -131,6 +131,7 @@ pub struct Store {
     latest: watch::Sender<i64>,
     files: std::sync::OnceLock<crate::files::Files>,
     rtc: std::sync::OnceLock<Value>,
+    turn: std::sync::OnceLock<crate::turn::Turn>,
 }
 
 /// What is known about a file a reader asked for.
@@ -195,6 +196,7 @@ impl Store {
             latest,
             files: std::sync::OnceLock::new(),
             rtc: std::sync::OnceLock::new(),
+            turn: std::sync::OnceLock::new(),
         })
     }
 
@@ -211,6 +213,31 @@ impl Store {
     /// and the port of the built-in STUN server, if any.
     pub fn set_rtc(&self, v: Value) {
         let _ = self.rtc.set(v);
+    }
+
+    /// A TURN relay that checks short-lived credentials (`--turn`).
+    pub fn set_turn(&self, t: crate::turn::Turn) {
+        let _ = self.turn.set(t);
+    }
+
+    /// The WebRTC settings for `actor`: with a TURN relay, its own credentials
+    /// and `expires` (Unix seconds), after which the client asks again.
+    pub fn rtc_for(&self, actor: &User) -> Value {
+        let mut rtc = self
+            .rtc
+            .get()
+            .cloned()
+            .unwrap_or_else(|| json!({"ice_servers": []}));
+        if let Some(t) = self.turn.get() {
+            let (server, expires) = t.credentials(actor.id, crate::util::now());
+            if let Some(list) = rtc["ice_servers"].as_array_mut() {
+                list.push(server);
+            } else {
+                rtc["ice_servers"] = json!([server]);
+            }
+            rtc["expires"] = json!(expires);
+        }
+        rtc
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -1521,11 +1548,7 @@ impl Store {
             .map(|u| u.map(|u| u.json()))
             .collect::<std::result::Result<_, _>>()?;
         let max_upload = self.files().map(|f| f.max_upload);
-        let rtc = self
-            .rtc
-            .get()
-            .cloned()
-            .unwrap_or_else(|| json!({"ice_servers": []}));
+        let rtc = self.rtc_for(actor);
         Ok(
             json!({"seq": seq, "me": actor.json(), "channels": channels, "users": users,
                   "limits": {"max_upload": max_upload, "max_files": MAX_FILES_PER_MESSAGE,

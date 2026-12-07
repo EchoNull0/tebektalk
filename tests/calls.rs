@@ -144,3 +144,33 @@ fn the_callee_is_rung_by_notification_until_they_answer() {
     let _ = id;
     assert!(s.take_push_batch(10).unwrap().is_empty());
 }
+
+#[test]
+fn turn_credentials_are_per_person_and_short_lived() {
+    let s = Store::open_in_memory().unwrap();
+    let p = people(&s, 2);
+    // Without a relay: whatever was configured, and no expiry.
+    s.set_rtc(json!({"ice_servers": [{"urls": "stun:stun.example:3478"}], "stun_port": null}));
+    assert!(s.state(&p[0]).unwrap()["rtc"].get("expires").is_none());
+
+    s.set_turn(
+        tebektalk::turn::Turn::new("turn:relay.example:3478", "0123456789abcdef", 3600).unwrap(),
+    );
+    let before = tebektalk::util::now();
+    let a = s.state(&p[0]).unwrap()["rtc"].clone();
+    let b = s.rtc_for(&p[1]);
+    // The fixed servers stay; the relay is added with this person's own name.
+    assert_eq!(a["ice_servers"][0]["urls"], "stun:stun.example:3478");
+    let (ta, tb) = (&a["ice_servers"][1], &b["ice_servers"][1]);
+    let exp = a["expires"].as_i64().unwrap();
+    assert!((before + 3600..=before + 3602).contains(&exp));
+    assert_eq!(ta["username"], format!("{exp}:{}", p[0].id));
+    assert!(
+        tb["username"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!(":{}", p[1].id))
+    );
+    assert_ne!(ta["credential"], tb["credential"]);
+    assert_eq!(ta["urls"], json!(["turn:relay.example:3478"]));
+}

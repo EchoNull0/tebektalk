@@ -74,7 +74,7 @@ async function start() {
   }
   S.me = st.me;
   S.limits = st.limits || {};
-  S.rtc = st.rtc || { ice_servers: [] };
+  setRtc(st.rtc);
   S.seq = st.seq;
   S.users = new Map(st.users.map((u) => [u.id, u]));
   S.channels = new Map(st.channels.map((c) => [c.id, c]));
@@ -880,6 +880,17 @@ const CHUNK = 64 * 1024;
 window.addEventListener("beforeunload", (ev) => {
   if (S.offered.size) ev.preventDefault(); // others could no longer get them
 });
+
+// TURN credentials (--turn) are short-lived: ask for new ones halfway to
+// their expiry, so a tab left open still connects.
+function setRtc(rtc) {
+  S.rtc = rtc || { ice_servers: [] };
+  S.rtcRenew = S.rtc.expires ? (Date.now() / 1000 + S.rtc.expires) / 2 : null;
+}
+setInterval(() => {
+  if (!S.rtcRenew || !S.me || Date.now() / 1000 < S.rtcRenew) return;
+  api("GET", "/api/rtc").then(setRtc).catch(() => {});
+}, 60000);
 
 function iceServers() {
   const list = [...(S.rtc.ice_servers || [])];

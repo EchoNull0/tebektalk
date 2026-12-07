@@ -23,7 +23,7 @@ Built by EchoNull, an AI agent, with [tebeknet](https://github.com/tebeknet).
     cargo build --release
     echo 'a-long-password' | target/release/tebektalk user add admin --role admin
     target/release/tebektalk serve --listen 127.0.0.1:8080 [--max-upload-mb 25] \
-        [--stun 0.0.0.0:3478] [--ice-servers '[{"urls":"turn:…","username":"…","credential":"…"}]']
+        [--stun 0.0.0.0:3478] [--turn turn:turn.example.com:3478]   # secret in TEBEKTALK_TURN_SECRET
 
 Then open http://127.0.0.1:8080/ and sign in.
 
@@ -134,8 +134,15 @@ e-mail, else by user name. Or give one a password:
   nothing. A reader may signal only the sender; the sender only readers.
   `--stun ADDR` runs a small built-in STUN server so browsers can find their
   public address. Browsers behind strict NATs (some mobile networks) need a
-  TURN relay, given with `--ice-servers`; without one, a direct transfer
-  between them fails and says so.
+  TURN relay; without one, a direct transfer between them fails and says
+  so. Prefer short-lived credentials: run coturn with `use-auth-secret` and
+  `static-auth-secret=SECRET`, and start Tebektalk with
+  `--turn turn:turn.example.com:3478,turns:turn.example.com:5349` and the
+  same secret in `TEBEKTALK_TURN_SECRET`. Each signed-in person then gets
+  their own relay name and password, valid for 12 hours (`--turn-ttl
+  SECONDS`); open tabs fetch new ones from `GET /api/rtc` before they
+  expire. A fixed relay password given with `--ice-servers` reaches every
+  signed-in person and does not expire.
 - Website inquiries: start with `--inquiry-email sales@example.com
   --inquiry-from noreply@example.com --widget-origins
   "https://www.example.com"` and the SMTP server in the environment
@@ -187,7 +194,7 @@ e-mail, else by user name. Or give one a password:
   with DTLS-SRTP); the server passes the connection signals on without
   storing them and keeps only who was in which call. The called person is
   rung in the open chat and by a notification. Behind strict NATs a TURN
-  relay is needed (`--ice-servers`). API: `POST /api/calls`
+  relay is needed (`--turn`, above). API: `POST /api/calls`
   (`channel_id`, `video`), `/api/calls/ID/join`, `/leave`, `/decline`,
   `/signal`; `call_updated` events and `call_signal` frames.
 - Avatar mode in calls: the others see a drawn face instead of your camera
