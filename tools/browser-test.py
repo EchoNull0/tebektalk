@@ -116,6 +116,17 @@ server = serve()
 T = 8000  # ms
 
 
+def poll(page, expr, timeout_ms=20000):
+    """wait_for_function polls with eval, which the page's CSP refuses;
+    evaluate does not."""
+    end = time.time() + timeout_ms / 1000
+    while time.time() < end:
+        if page.evaluate(expr):
+            return
+        time.sleep(0.2)
+    raise AssertionError(f"not true in time: {expr}")
+
+
 def sign_in(page, name, password="password-123"):
     page.goto(BASE + "/")
     page.fill("#login-name", name)
@@ -468,11 +479,11 @@ try:
         check("the other side is rung", "Ana Kim" in b.locator("#call-incoming-text").inner_text())
         b.click("#call-accept")
         connected = "Call.state().peers.length === 1 && Call.state().peers[0] === 'connected'"
-        a.wait_for_function(connected, timeout=20000)
-        b.wait_for_function(connected, timeout=20000)
+        poll(a, connected)
+        poll(b, connected)
         playing = "[...document.querySelectorAll('#call-tiles video')].some(v => v.videoWidth > 0)"
-        a.wait_for_function(playing, timeout=20000)
-        b.wait_for_function(playing, timeout=20000)
+        poll(a, playing)
+        poll(b, playing)
         check("a video call connects both ways", True)
         a.click("#call-hangup")
         expect(b.locator("#call")).to_be_hidden(timeout=T)
