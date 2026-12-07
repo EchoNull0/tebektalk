@@ -562,8 +562,8 @@ try:
         # start listening (no voice goes to a speech service).
         # Headless Chromium's own recogniser crashes the page when asked, so
         # stand in one that cannot process locally (as older browsers).
-        a.evaluate("window.SpeechRecognition = window.webkitSpeechRecognition ="
-                   " function () { throw new Error('must not be made'); }")
+        a.evaluate("() => { window.SpeechRecognition = window.webkitSpeechRecognition ="
+                   " function () { throw new Error('must not be made'); }; }")
         a.click("#call-captions")
         poll(a, "document.querySelector('#call-status').textContent.includes('on-device')")
         check("captions are not started without on-device recognition",
