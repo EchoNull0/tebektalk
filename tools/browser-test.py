@@ -560,10 +560,12 @@ try:
               b.locator(f"{tile} .caption").inner_text() == "안녕하세요 벤 반가워요")
         # Without on-device recognition the button explains and does not
         # start listening (no voice goes to a speech service).
-        # (A newer one may offer to download a speech model: say no.)
-        a.once("dialog", lambda d: d.dismiss())
+        # Headless Chromium's own recogniser crashes the page when asked, so
+        # stand in one that cannot process locally (as older browsers).
+        a.evaluate("window.SpeechRecognition = window.webkitSpeechRecognition ="
+                   " function () { throw new Error('must not be made'); }")
         a.click("#call-captions")
-        a.wait_for_timeout(1500)
+        poll(a, "document.querySelector('#call-status').textContent.includes('on-device')")
         check("captions are not started without on-device recognition",
               a.evaluate("Captions.state().on") is False)
         a.click("#call-hangup")
