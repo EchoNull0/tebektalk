@@ -462,7 +462,8 @@ try:
         b.wait_for_function(ready, timeout=T)
         a.select_option("#new-secret-user", label="Ben Lee")
         dialogs = []
-        a.on("dialog", lambda d: (dialogs.append(d.message), d.dismiss()))
+        on_dialog = lambda d: (dialogs.append(d.message), d.dismiss())
+        a.on("dialog", on_dialog)
         a.click("#new-secret button[type=submit]")
         try:
             expect(a.locator("#secret-title")).to_have_text("🔐 Ben Lee", timeout=T)
@@ -471,6 +472,7 @@ try:
                      + " dialogs=" + repr(dialogs)
                      + " devices=" + a.evaluate("fetch('/api/secret/users/' + [...S.users.values()].find(u => u.name === 'ben').id + '/devices').then(r => r.text())"))
             raise
+        a.remove_listener("dialog", on_dialog)
         check("a secret chat starts", a.locator("#secret").is_visible() and a.locator("#channel").is_hidden())
         b.locator("#secrets a", has_text="Ana Kim").click()
         expect(b.locator("#secret-title")).to_have_text("🔐 Ana Kim", timeout=T)
