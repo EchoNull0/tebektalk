@@ -1,0 +1,66 @@
+name: release
+# Runs when a version tag (v1.2.3) is pushed. Builds reproducibly, attaches
+# the binaries with their SHA-256 sums, and records a signed build
+# provenance (Sigstore, through GitHub) for each, so anyone can check that a
+# binary came from this repository at this tag:
+#   gh attestation verify tebektalk-linux-x86_64 --repo EchoNull0/tebektalk
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: tebektalk-linux-x86_64
+          - os: ubuntu-24.04-arm
+            name: tebektalk-linux-aarch64
+          - os: macos-latest
+            name: tebektalk-macos-aarch64
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sh tools/repro-build.sh "${{ matrix.name }}"
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: ${{ matrix.name }}
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+      - name: checksums and the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum tebektalk-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft \
+            --title "$GITHUB_REF_NAME" --notes "Checksums (SHA-256):
+
+          \`\`\`
+          $(cat SHA256SUMS)
+          \`\`\`
+
+          Check a download: \`sha256sum -c SHA256SUMS\` and
+          \`gh attestation verify FILE --repo $GITHUB_REPOSITORY\`.
+          A running server prints its own checksum at start and with \`tebektalk version\`." \
+            tebektalk-* SHA256SUMS

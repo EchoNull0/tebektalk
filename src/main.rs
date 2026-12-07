@@ -17,6 +17,8 @@ const USAGE: &str = "usage:
       (prints a token for the bot to use as Authorization: Bearer)
   tebektalk user add NAME [--role admin|member|guest] [--display-name TEXT] [--data DIR]
   tebektalk user passwd NAME [--data DIR]
+  tebektalk version        (prints the version and the program's SHA-256)
+  (every command refuses to run as root unless --allow-root)
       (both read the password from standard input)
   tebektalk import slack EXPORT-DIR [--data DIR]       (the unzipped workspace export)
   tebektalk import mattermost EXPORT.jsonl [--data DIR] (mmctl export, unzipped)
@@ -39,8 +41,9 @@ fn opt(args: &[String], name: &str) -> Option<String> {
 fn open_store(args: &[String]) -> Arc<Store> {
     let dir = PathBuf::from(opt(args, "--data").unwrap_or_else(|| "tebektalk-data".into()));
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| die(&format!("{}: {e}", dir.display())));
-    let store = Store::open(&dir.join("tebektalk.db"))
-        .unwrap_or_else(|e| die(&format!("cannot open database: {e:?}")));
+    let db = dir.join("tebektalk.db");
+    let store = Store::open(&db).unwrap_or_else(|e| die(&format!("cannot open database: {e:?}")));
+    lock_down(&dir, &db, args.iter().any(|a| a == "--allow-root"));
     let max = match opt(args, "--max-upload-mb") {
         Some(v) => {
             v.parse::<u64>()
@@ -206,6 +209,53 @@ fn rtc_config(args: &[String]) -> (serde_json::Value, Option<String>) {
     )
 }
 
+/// The data is readable by this account only, and the program does not run
+/// as root: a flaw in it then reaches only its own files, and root-owned
+/// data cannot lock out the service account later.
+#[cfg(unix)]
+fn lock_down(dir: &std::path::Path, db: &std::path::Path, allow_root: bool) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = std::fs::metadata(db).unwrap_or_else(|e| die(&format!("{}: {e}", db.display())));
+    if meta.uid() == 0 && !allow_root {
+        die(
+            "refusing to run as root: use a dedicated account (or --allow-root, e.g. in a container)",
+        );
+    }
+    let set = |p: &std::path::Path, mode: u32| {
+        if p.exists()
+            && let Err(e) = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+        {
+            die(&format!("{}: {e}", p.display()));
+        }
+    };
+    set(dir, 0o700);
+    for f in ["tebektalk.db", "tebektalk.db-wal", "tebektalk.db-shm"] {
+        set(&dir.join(f), 0o600);
+    }
+}
+
+#[cfg(not(unix))]
+fn lock_down(_: &std::path::Path, _: &std::path::Path, _: bool) {}
+
+/// Version and the SHA-256 of the running program, to compare with the
+/// published release checksums.
+fn identity() -> String {
+    use sha2::Digest;
+    let hash = std::env::current_exe()
+        .and_then(std::fs::read)
+        .map(|b| {
+            sha2::Sha256::digest(&b)
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect::<String>()
+        })
+        .unwrap_or_else(|e| format!("unknown ({e})"));
+    format!(
+        "tebektalk {} (binary sha256 {hash})",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 /// Encryption on the way: built-in TLS (`--tls-cert`/`--tls-key`), or a TLS
 /// proxy in front (`--behind-tls-proxy`). Without either, the server listens
 /// only on loopback, so a forgotten setting never serves plain HTTP to the
@@ -283,6 +333,7 @@ fn main() {
                         .unwrap_or_else(|e| die(&format!("TLS: {e}")))
                 });
                 let scheme = if tls.is_some() { "https" } else { "http" };
+                eprintln!("{}", identity());
                 eprintln!("tebektalk listening on {scheme}://{listen}");
                 if let Some(addr) = opt(&args, "--redirect-http") {
                     let l = tokio::net::TcpListener::bind(&addr)
@@ -334,6 +385,7 @@ fn main() {
                 Err(e) => die(&format!("{e:?}")),
             }
         }
+        Some("version") => println!("{}", identity()),
         Some("user") if args.get(1).map(String::as_str) == Some("passwd") => {
             let name = args.get(2).cloned().unwrap_or_else(|| die(USAGE));
             let password = read_password();

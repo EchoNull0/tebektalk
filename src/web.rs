@@ -86,6 +86,13 @@ pub fn asset(path: &str) -> Option<Response> {
             ("x-content-type-options".into(), "nosniff".into()),
             ("referrer-policy".into(), "no-referrer".into()),
             ("x-frame-options".into(), "DENY".into()),
+            // No other window keeps a handle to this one; no powerful
+            // features the client does not use.
+            ("cross-origin-opener-policy".into(), "same-origin".into()),
+            (
+                "permissions-policy".into(),
+                "camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=()".into(),
+            ),
         ],
         body: body.into(),
     })

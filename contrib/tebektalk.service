@@ -1,0 +1,54 @@
+# systemd unit for Tebektalk: a dedicated account, and the program may
+# write only its data directory. If it is ever taken over, it reaches little.
+#
+#   useradd --system --home /var/lib/tebektalk --shell /usr/sbin/nologin tebektalk
+#   install -o tebektalk -g tebektalk -m 700 -d /var/lib/tebektalk
+#   cp contrib/tebektalk.service /etc/systemd/system/ && systemctl enable --now tebektalk
+#
+# Certificates: give the account read access (e.g. a deploy hook that copies
+# them to /var/lib/tebektalk/tls), or put a TLS proxy in front and use
+# --behind-tls-proxy with a loopback --listen.
+[Unit]
+Description=Tebektalk team chat
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=tebektalk
+Group=tebektalk
+ExecStart=/usr/local/bin/tebektalk serve --data /var/lib/tebektalk \
+  --listen 0.0.0.0:443 --redirect-http 0.0.0.0:80 \
+  --tls-cert /var/lib/tebektalk/tls/fullchain.pem --tls-key /var/lib/tebektalk/tls/privkey.pem \
+  --public-url https://chat.example.com
+Restart=on-failure
+# Ports below 1024 without root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+# Read-only system, private /tmp and /dev, no home directories.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tebektalk
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

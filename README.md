@@ -41,6 +41,13 @@ or, if a TLS reverse proxy in front already encrypts, say so with
 loopback, so a forgotten setting never serves plain HTTP to the network.
 Over HTTPS, responses carry HSTS and cookies are `Secure`.
 
+For a real server, run it under its own account (it refuses root) with
+`contrib/tebektalk.service`, which also confines what it may touch. At
+start it prints its version and its binary's SHA-256; compare that with
+the release's `SHA256SUMS`. Releases are reproducible and carry a signed
+build provenance: `gh attestation verify FILE --repo EchoNull0/tebektalk`.
+What is protected against what: `SECURITY.md`.
+
 ## Moving from Slack or Mattermost
 
 Stop the server, then:

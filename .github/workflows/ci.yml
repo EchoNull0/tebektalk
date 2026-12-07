@@ -48,3 +48,17 @@ jobs:
       - run: cargo build --release --locked --manifest-path tebekey/Cargo.toml
       - name: sign in to Tebektalk with a Tebekey account
         run: python3 tools/oidc-tebekey-test.py target/release/tebektalk tebekey/target/release/tebekey "$RUNNER_TEMP/oidc"
+  reproducible:
+    # The same source gives the same binary when built in another place.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: build twice, in two directories
+        run: |
+          for d in a b; do
+            mkdir -p "$RUNNER_TEMP/$d" && cp -r . "$RUNNER_TEMP/$d/src"
+            (cd "$RUNNER_TEMP/$d/src" && sh tools/repro-build.sh "$RUNNER_TEMP/$d.bin")
+          done
+          sha256sum "$RUNNER_TEMP/a.bin" "$RUNNER_TEMP/b.bin"
+          cmp "$RUNNER_TEMP/a.bin" "$RUNNER_TEMP/b.bin"
