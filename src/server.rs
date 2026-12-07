@@ -341,7 +341,9 @@ async fn respond(
         return Ok(upload(app, req, request_base).await);
     }
     if request_base.path.starts_with("/api/files/") && request_base.method == "GET" {
-        return Ok(download(app, request_base).await);
+        let range = header(&req, "range");
+        let if_range = header(&req, "if-range");
+        return Ok(download(app, request_base, range, if_range).await);
     }
     let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {
         Ok(b) => b.to_bytes(),
@@ -537,7 +539,14 @@ async fn upload(app: Arc<App>, req: hyper::Request<Incoming>, r: Request) -> Hyp
 }
 
 /// `GET /api/files/ID[/NAME]`: the bytes, for those who may read the message.
-async fn download(app: Arc<App>, r: Request) -> HyperResponse {
+/// One byte range may be asked for (resuming, seeking); stored files never
+/// change, so the ETag is just the id and size.
+async fn download(
+    app: Arc<App>,
+    r: Request,
+    range: Option<String>,
+    if_range: Option<String>,
+) -> HyperResponse {
     let err = |status, msg: &str| build(Response::error(status, msg));
     let Some(user) = user_of(&app, &r).await else {
         return err(401, "sign in first");
@@ -573,20 +582,47 @@ async fn download(app: Arc<App>, r: Request) -> HyperResponse {
     let Some(path) = files.path(&key) else {
         return err(404, "not found");
     };
-    let file = match tokio::fs::File::open(&path).await {
+    let size = u64::try_from(size).unwrap_or(0);
+    let etag = format!("\"f{id}-{size}\"");
+    // If-Range with anything but our ETag (a date, an old tag): whole file.
+    let range = if if_range.is_some_and(|v| v.trim() != etag) {
+        crate::files::Range::Full
+    } else {
+        crate::files::parse_range(range.as_deref(), size)
+    };
+    let (status, start, len) = match range {
+        crate::files::Range::Full => (200, 0, size),
+        crate::files::Range::Part(a, b) => (206, a, b - a + 1),
+        crate::files::Range::Unsatisfiable => {
+            let mut resp = build(Response::error(416, "range not satisfiable"));
+            if let Ok(v) = format!("bytes */{size}").parse() {
+                resp.headers_mut().insert("content-range", v);
+            }
+            return resp;
+        }
+    };
+    let mut file = match tokio::fs::File::open(&path).await {
         Ok(f) => f,
         Err(e) => {
             eprintln!("file {id} missing on disk: {e}");
             return err(404, "not found");
         }
     };
+    if start > 0 {
+        use tokio::io::AsyncSeekExt;
+        if let Err(e) = file.seek(std::io::SeekFrom::Start(start)).await {
+            eprintln!("file {id} seek: {e}");
+            return err(500, "internal error");
+        }
+    }
     let inline = crate::files::inline_type(&mime);
     let ctype = if inline {
         mime.as_str()
     } else {
         "application/octet-stream"
     };
-    let stream = futures_util::stream::unfold(file, |mut f| async move {
+    let body = tokio::io::AsyncReadExt::take(file, len);
+    let stream = futures_util::stream::unfold(body, |mut f| async move {
         use tokio::io::AsyncReadExt;
         let mut buf = vec![0u8; 64 * 1024];
         match f.read(&mut buf).await {
@@ -598,20 +634,28 @@ async fn download(app: Arc<App>, r: Request) -> HyperResponse {
             Err(e) => Some((Err(e), f)),
         }
     });
-    hyper::Response::builder()
-        .status(200)
+    let mut b = hyper::Response::builder()
+        .status(status)
         .header("content-type", ctype)
-        .header("content-length", size.to_string())
-        .header(
-            "content-disposition",
-            crate::files::disposition(inline, &name),
-        )
-        .header("x-content-type-options", "nosniff")
-        .header("content-security-policy", "default-src 'none'; sandbox")
-        .header("cross-origin-resource-policy", "same-origin")
-        .header("cache-control", "private, max-age=3600")
-        .body(BodyExt::boxed(StreamBody::new(stream)))
-        .unwrap_or_else(|_| build(Response::error(500, "internal error")))
+        .header("content-length", len.to_string())
+        .header("accept-ranges", "bytes")
+        .header("etag", &etag);
+    if status == 206 {
+        b = b.header(
+            "content-range",
+            format!("bytes {start}-{}/{size}", start + len - 1),
+        );
+    }
+    b.header(
+        "content-disposition",
+        crate::files::disposition(inline, &name),
+    )
+    .header("x-content-type-options", "nosniff")
+    .header("content-security-policy", "default-src 'none'; sandbox")
+    .header("cross-origin-resource-policy", "same-origin")
+    .header("cache-control", "private, max-age=3600")
+    .body(BodyExt::boxed(StreamBody::new(stream)))
+    .unwrap_or_else(|_| build(Response::error(500, "internal error")))
 }
 
 async fn websocket(app: Arc<App>, mut req: hyper::Request<Incoming>) -> HyperResponse {

@@ -119,6 +119,60 @@ pub fn inline_type(mime: &str) -> bool {
     )
 }
 
+/// What to send for a `Range` request header (RFC 9110 §14).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Range {
+    /// The whole file (no header, a form we do not serve, or a stale `If-Range`).
+    Full,
+    /// Bytes `start..=end`.
+    Part(u64, u64),
+    /// 416: the one range asked for lies past the end.
+    Unsatisfiable,
+}
+
+/// One `bytes=` range. Several ranges, other units and bad syntax are
+/// ignored (a server may always answer with the whole file); only a
+/// well-formed range past the end is refused.
+pub fn parse_range(header: Option<&str>, size: u64) -> Range {
+    let Some(h) = header else {
+        return Range::Full;
+    };
+    let Some((unit, spec)) = h.trim().split_once('=') else {
+        return Range::Full;
+    };
+    if !unit.trim().eq_ignore_ascii_case("bytes") || spec.contains(',') {
+        return Range::Full;
+    }
+    let Some((a, b)) = spec.trim().split_once('-') else {
+        return Range::Full;
+    };
+    let num = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+            .then(|| s.parse::<u64>().ok())
+            .flatten()
+    };
+    match (a.is_empty(), num(a), num(b)) {
+        // bytes=-N: the last N bytes.
+        (true, _, Some(n)) => {
+            if n == 0 || size == 0 {
+                Range::Unsatisfiable
+            } else {
+                Range::Part(size - n.min(size), size - 1)
+            }
+        }
+        (false, Some(start), end) if b.is_empty() || end.is_some() => {
+            if end.is_some_and(|e| e < start) {
+                Range::Full
+            } else if start >= size {
+                Range::Unsatisfiable
+            } else {
+                Range::Part(start, end.map_or(size - 1, |e| e.min(size - 1)))
+            }
+        }
+        _ => Range::Full,
+    }
+}
+
 /// A declared content type, if it is a plain `type/subtype`.
 pub fn clean_mime(ct: Option<&str>) -> String {
     let m = ct
@@ -169,6 +223,39 @@ pub fn disposition(inline: bool, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranges() {
+        use Range::*;
+        let r = |h: &str, size| parse_range(Some(h), size);
+        assert_eq!(parse_range(None, 10), Full);
+        assert_eq!(r("bytes=0-0", 10), Part(0, 0));
+        assert_eq!(r("bytes=2-5", 10), Part(2, 5));
+        assert_eq!(r("Bytes = 2-", 10), Part(2, 9));
+        assert_eq!(r("bytes=2-99", 10), Part(2, 9));
+        assert_eq!(r("bytes=-3", 10), Part(7, 9));
+        assert_eq!(r("bytes=-30", 10), Part(0, 9));
+        assert_eq!(r("bytes=9-9", 10), Part(9, 9));
+        assert_eq!(r("bytes=10-", 10), Unsatisfiable);
+        assert_eq!(r("bytes=10-20", 10), Unsatisfiable);
+        assert_eq!(r("bytes=-0", 10), Unsatisfiable);
+        assert_eq!(r("bytes=0-", 0), Unsatisfiable);
+        assert_eq!(r("bytes=-1", 0), Unsatisfiable);
+        // Ignored: served whole.
+        for h in [
+            "bytes=5-2",
+            "bytes=0-1,4-5",
+            "items=0-1",
+            "bytes=",
+            "bytes=-",
+            "bytes=a-b",
+            "bytes=+1-2",
+            "bytes=1",
+            "bytes=99999999999999999999-",
+        ] {
+            assert_eq!(r(h, 10), Full, "{h}");
+        }
+    }
 
     #[test]
     fn names_and_types() {

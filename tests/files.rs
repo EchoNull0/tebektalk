@@ -347,6 +347,97 @@ async fn only_plain_images_are_shown_inline() {
     assert_eq!(f["name"], "passwd");
 }
 
+async fn get_range(addr: &str, token: &str, path: &str, extra: &str) -> Reply {
+    let head = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n{extra}\r\n"
+    );
+    raw(addr, &head, b"").await
+}
+
+#[tokio::test]
+async fn byte_ranges_resume_and_seek() {
+    let s = start("range", true).await;
+    let (ta, _) = login(&s.addr, &s.store, "ana", Role::Member).await;
+    let (tc, _) = login(&s.addr, &s.store, "cat", Role::Member).await;
+    let ch = post_json(&s.addr, &ta, "/api/channels", &json!({"name": "team"}))
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    // Larger than one 64 KB read so a range crosses chunk boundaries.
+    let data: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let f = upload(&s.addr, &ta, ch, "v.bin", "application/octet-stream", &data)
+        .await
+        .json();
+    let id = f["id"].as_i64().unwrap();
+    // Not yet posted: only ana may read it.
+    let path = format!("/api/files/{id}");
+
+    let whole = get(&s.addr, &ta, &path).await;
+    assert_eq!(whole.status, 200);
+    assert_eq!(whole.body, data);
+    assert_eq!(whole.header("accept-ranges").as_deref(), Some("bytes"));
+    let etag = whole.header("etag").unwrap();
+
+    let n = data.len();
+    for (h, a, b) in [
+        ("bytes=0-0", 0, 0),
+        ("bytes=65530-131080", 65530, 131080),
+        ("bytes=150000-", 150000, n - 1),
+        ("bytes=-1000", n - 1000, n - 1),
+        ("bytes=199999-500000", n - 1, n - 1),
+    ] {
+        let r = get_range(&s.addr, &ta, &path, &format!("Range: {h}\r\n")).await;
+        assert_eq!(r.status, 206, "{h}");
+        assert_eq!(r.body, &data[a..=b], "{h}");
+        assert_eq!(
+            r.header("content-range").unwrap(),
+            format!("bytes {a}-{b}/{n}"),
+            "{h}"
+        );
+        assert_eq!(r.header("content-length").unwrap(), (b - a + 1).to_string());
+        assert!(r.header("content-disposition").is_some());
+    }
+
+    // Past the end: 416 with the size.
+    let r = get_range(&s.addr, &ta, &path, "Range: bytes=200000-\r\n").await;
+    assert_eq!(r.status, 416);
+    assert_eq!(r.header("content-range").unwrap(), format!("bytes */{n}"));
+
+    // Several ranges, bad syntax: the whole file.
+    for h in ["bytes=0-1,5-6", "bytes=9-2", "lines=1-2"] {
+        let r = get_range(&s.addr, &ta, &path, &format!("Range: {h}\r\n")).await;
+        assert_eq!(r.status, 200, "{h}");
+        assert_eq!(r.body, data, "{h}");
+    }
+
+    // If-Range: our ETag keeps the range, anything else sends it all.
+    let r = get_range(
+        &s.addr,
+        &ta,
+        &path,
+        &format!("Range: bytes=10-19\r\nIf-Range: {etag}\r\n"),
+    )
+    .await;
+    assert_eq!((r.status, r.body.as_slice()), (206, &data[10..20]));
+    for other in ["\"f1-1\"", "Wed, 21 Oct 2015 07:28:00 GMT"] {
+        let r = get_range(
+            &s.addr,
+            &ta,
+            &path,
+            &format!("Range: bytes=10-19\r\nIf-Range: {other}\r\n"),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{other}");
+        assert_eq!(r.body, data);
+    }
+
+    // A range does not open the door: no access, no bytes.
+    let r = get_range(&s.addr, &tc, &path, "Range: bytes=0-9\r\n").await;
+    assert_eq!(r.status, 404);
+    assert!(!r.body.starts_with(&data[..10]));
+}
+
 #[tokio::test]
 async fn limits_and_refusals() {
     let s = start("limits", true).await;
