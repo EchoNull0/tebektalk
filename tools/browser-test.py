@@ -458,6 +458,11 @@ try:
 
         # secret chats: end-to-end encrypted between ana's and ben's browsers
         ready = "window.Secret && !document.querySelector('#new-secret').hidden"
+        # Ben signed in from three browsers; a chat goes to the device he
+        # used last, so make it this one.
+        b.wait_for_timeout(1100)
+        b.reload()
+        expect(b.locator("#me")).to_have_text("Ben Lee", timeout=T)
         a.wait_for_function(ready, timeout=T)
         b.wait_for_function(ready, timeout=T)
         a.select_option("#new-secret-user", label="Ben Lee")

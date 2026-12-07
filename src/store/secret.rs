@@ -12,7 +12,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
-/// Devices with secret-chat keys per person.
+/// Devices with secret-chat keys per person; a new one beyond this replaces
+/// the one used longest ago.
 pub const MAX_DEVICES: i64 = 10;
 /// One-time prekeys kept per device.
 pub const MAX_PREKEYS: i64 = 100;
@@ -131,7 +132,7 @@ fn own_device(c: &Connection, actor: &User, device: i64) -> Result<()> {
 fn device_json(c: &Connection, id: i64) -> Result<Value> {
     Ok(c.query_row(
         "SELECT d.id, d.user_id, d.label, d.ik, d.sk, d.created_at,
-                (SELECT count(*) FROM e2e_prekeys p WHERE p.device_id = d.id)
+                (SELECT count(*) FROM e2e_prekeys p WHERE p.device_id = d.id), d.seen_at
          FROM e2e_devices d WHERE d.id = ?1",
         [id],
         |r| {
@@ -143,6 +144,7 @@ fn device_json(c: &Connection, id: i64) -> Result<Value> {
                 "sk": r.get::<_, String>(4)?,
                 "created_at": r.get::<_, i64>(5)?,
                 "prekeys": r.get::<_, i64>(6)?,
+                "seen_at": r.get::<_, i64>(7)?,
             }))
         },
     )?)
@@ -186,6 +188,27 @@ fn end_chat(c: &Connection, id: i64) -> Result<Option<i64>> {
     Ok(Some(emit_both(c, "secret_chat_ended", &chat)?))
 }
 
+/// Takes a device out: its keys go, its chats end.
+fn remove_device(c: &Connection, device: i64) -> Result<Option<i64>> {
+    c.execute(
+        "UPDATE e2e_devices SET removed_at = ?1 WHERE id = ?2",
+        params![now(), device],
+    )?;
+    c.execute("DELETE FROM e2e_prekeys WHERE device_id = ?1", [device])?;
+    let chats: Vec<i64> = {
+        let mut st = c.prepare(
+            "SELECT id FROM e2e_chats WHERE (a_device = ?1 OR b_device = ?1) AND ended_at IS NULL",
+        )?;
+        st.query_map([device], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?
+    };
+    let mut last = None;
+    for id in chats {
+        last = end_chat(c, id)?.or(last);
+    }
+    Ok(last)
+}
+
 impl Store {
     /// Registers this browser's secret-chat keys:
     /// `{label, ik, sk, ik_sig, spk: {id, pub, sig}, opks: [{id, pub}]}`.
@@ -207,14 +230,21 @@ impl Store {
             [actor.id],
             |r| r.get(0),
         )?;
+        let mut last = None;
         if n >= MAX_DEVICES {
-            return Err(invalid(&format!(
-                "at most {MAX_DEVICES} devices with secret chats; remove one first"
-            )));
+            // Full: the device used longest ago makes room (it is most likely
+            // a browser no longer used); its chats end.
+            let oldest: i64 = tx.query_row(
+                "SELECT id FROM e2e_devices WHERE user_id = ?1 AND removed_at IS NULL
+                 ORDER BY seen_at, id LIMIT 1",
+                [actor.id],
+                |r| r.get(0),
+            )?;
+            last = remove_device(&tx, oldest)?;
         }
         tx.execute(
-            "INSERT INTO e2e_devices (user_id, label, ik, sk, ik_sig, spk_id, spk, spk_sig, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO e2e_devices (user_id, label, ik, sk, ik_sig, spk_id, spk, spk_sig, created_at, seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
             params![actor.id, label, B64.encode(&ik), B64.encode(&sk),
                     b["ik_sig"].as_str().unwrap_or(""), spk_id, spk, spk_sig, now()],
         )?;
@@ -223,7 +253,7 @@ impl Store {
             add_prekeys(&tx, id, &b["opks"])?;
         }
         let v = device_json(&tx, id)?;
-        tx.commit()?;
+        self.committed(tx, last)?;
         Ok(v)
     }
 
@@ -261,22 +291,7 @@ impl Store {
         let mut c = self.lock();
         let tx = c.transaction()?;
         own_device(&tx, actor, device)?;
-        tx.execute(
-            "UPDATE e2e_devices SET removed_at = ?1 WHERE id = ?2",
-            params![now(), device],
-        )?;
-        tx.execute("DELETE FROM e2e_prekeys WHERE device_id = ?1", [device])?;
-        let chats: Vec<i64> = {
-            let mut st = tx.prepare(
-                "SELECT id FROM e2e_chats WHERE (a_device = ?1 OR b_device = ?1) AND ended_at IS NULL",
-            )?;
-            st.query_map([device], |r| r.get(0))?
-                .collect::<std::result::Result<_, _>>()?
-        };
-        let mut last = None;
-        for id in chats {
-            last = end_chat(&tx, id)?.or(last);
-        }
+        let last = remove_device(&tx, device)?;
         self.committed(tx, last)
     }
 
@@ -291,7 +306,8 @@ impl Store {
             return Ok(Vec::new());
         }
         let mut st = c.prepare(
-            "SELECT id FROM e2e_devices WHERE user_id = ?1 AND removed_at IS NULL ORDER BY id",
+            "SELECT id FROM e2e_devices WHERE user_id = ?1 AND removed_at IS NULL
+             ORDER BY seen_at DESC, id DESC",
         )?;
         let ids: Vec<i64> = st
             .query_map([user_id], |r| r.get(0))?
@@ -455,6 +471,12 @@ impl Store {
     pub fn secret_inbox(&self, actor: &User, device: i64, limit: usize) -> Result<Vec<Value>> {
         let c = self.lock();
         own_device(&c, actor, device)?;
+        // A device checks its inbox whenever its chat is open: the last check
+        // says which of a person's devices is in use.
+        c.execute(
+            "UPDATE e2e_devices SET seen_at = ?1 WHERE id = ?2",
+            params![now(), device],
+        )?;
         let mut st = c.prepare(
             "SELECT id, chat_id, from_device, data, created_at FROM e2e_messages
              WHERE to_device = ?1 ORDER BY id LIMIT ?2",
@@ -515,6 +537,12 @@ impl Store {
         )?)
     }
 }
+
+pub(super) const SCHEMA_V12: &str = "BEGIN;
+    ALTER TABLE e2e_devices ADD COLUMN seen_at INTEGER NOT NULL DEFAULT 0;
+    UPDATE e2e_devices SET seen_at = created_at;
+    UPDATE meta SET value = '12' WHERE key = 'schema_version';
+    COMMIT;";
 
 pub(super) const SCHEMA_V11: &str = "BEGIN;
     CREATE TABLE e2e_devices (

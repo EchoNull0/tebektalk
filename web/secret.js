@@ -255,17 +255,8 @@
       note(`${userName(userId)} has no device with secret chats yet (they appear once the person signs in with a current browser).`);
       return;
     }
-    let peer = devices[devices.length - 1];
-    if (devices.length > 1) {
-      const pick = prompt(
-        `${userName(userId)} has ${devices.length} devices. Which one?\n` +
-          devices.map((d, i) => `${i + 1}: ${d.label || "device"} (since ${new Date(d.created_at * 1000).toLocaleDateString()})`).join("\n"),
-        String(devices.length),
-      );
-      const i = Number(pick) - 1;
-      if (!(i >= 0 && i < devices.length)) return;
-      peer = devices[i];
-    }
+    // The device the person used most recently (listed first).
+    const peer = devices[0];
     await locked(async () => {
       const r = await api("POST", "/api/secret/chats", { device_id: X.device.id, peer_device: peer.id });
       const saved = await get(k("device"));
@@ -426,6 +417,11 @@
   $("secret-forget").addEventListener("click", () => forget().catch((e) => note(e.message)));
   $("secret-search").addEventListener("input", () => render());
   $("secret-search-form").addEventListener("submit", (ev) => ev.preventDefault());
+  // Coming back to the tab: fetch anything missed (this also tells the
+  // server this device is the one in use).
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && X.device) pull().catch(() => {});
+  });
 
   window.Secret = {
     async start(openId) {

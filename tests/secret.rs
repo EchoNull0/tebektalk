@@ -253,14 +253,44 @@ fn keys_are_checked_and_prekeys_given_once() {
 }
 
 #[test]
-fn a_person_has_at_most_ten_devices() {
+fn a_new_device_beyond_ten_replaces_the_one_used_longest_ago() {
     let s = Store::open_in_memory().unwrap();
     let ana = user(&s, "ana", Role::Member);
-    for _ in 0..tebektalk::store::MAX_DEVICES {
-        s.add_secret_device(&ana, &bundle(1..1)).unwrap();
-    }
-    assert!(matches!(
-        s.add_secret_device(&ana, &bundle(1..1)),
-        Err(Error::Invalid(_))
-    ));
+    let ben = user(&s, "ben", Role::Member);
+    let ids: Vec<i64> = (0..tebektalk::store::MAX_DEVICES)
+        .map(|_| {
+            s.add_secret_device(&ana, &bundle(1..1)).unwrap()["id"]
+                .as_i64()
+                .unwrap()
+        })
+        .collect();
+    // All were seen in the same second: the lowest id goes first. Make the
+    // first one recently used, so the second is the oldest.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    s.secret_inbox(&ana, ids[0], 1).unwrap();
+    let devices = s.secret_devices_of(&ben, ana.id).unwrap();
+    assert_eq!(devices[0]["id"], ids[0], "most recently used first");
+    let db = s.add_secret_device(&ben, &bundle(1..2)).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let chat = s.start_secret_chat(&ben, db, ids[1]).unwrap()["chat"]["id"]
+        .as_i64()
+        .unwrap();
+    let new = s.add_secret_device(&ana, &bundle(1..1)).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let left: Vec<i64> = s
+        .secret_devices_of(&ben, ana.id)
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(left.len() as i64, tebektalk::store::MAX_DEVICES);
+    assert!(left.contains(&new) && left.contains(&ids[0]) && !left.contains(&ids[1]));
+    assert_eq!(
+        s.send_secret(&ben, chat, db, &json!({"c": "x"}))
+            .unwrap_err(),
+        Error::Conflict("this secret chat has ended".to_string()),
+        "the replaced device's chats ended"
+    );
 }

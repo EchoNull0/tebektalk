@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::watch;
 
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 /// Push subscriptions kept per user (browsers and devices); the oldest go.
 pub const MAX_PUSH_SUBS: i64 = 10;
 pub const MAX_BODY_CHARS: usize = 8000;
@@ -1858,6 +1858,10 @@ fn migrate(c: &Connection) -> Result<()> {
     if v < 11 {
         // Secret chats (store/secret.rs).
         c.execute_batch(secret::SCHEMA_V11)?;
+    }
+    if v < 12 {
+        // Which device of a person is in use.
+        c.execute_batch(secret::SCHEMA_V12)?;
     }
     Ok(())
 }

@@ -131,7 +131,10 @@ Over HTTPS, responses carry HSTS and cookies are `Secure`.
   deleted from the server once the receiving device confirms it (or after
   30 days undelivered). Secret chats are never searched on the server, never
   in history, and their notifications say only "new secret message". Both
-  people can compare a safety number to rule out a swapped key. A new device
+  people can compare a safety number to rule out a swapped key. Each
+  browser a person signs in with gets its own keys (up to 10; an eleventh
+  replaces the one used longest ago); a new chat goes to the device they
+  used most recently. A new device
   starts without the old messages. API under `/api/secret`: `devices`
   (register a device's public keys; refill one-time prekeys), `users/ID/devices`,
   `chats` (start: returns the other device's keys with one one-time prekey,
