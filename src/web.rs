@@ -6,6 +6,8 @@ const INDEX: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const APP_CSS: &str = include_str!("../web/app.css");
 const SW_JS: &str = include_str!("../web/sw.js");
+const E2EE_JS: &str = include_str!("../web/e2ee.js");
+const SECRET_JS: &str = include_str!("../web/secret.js");
 const MANIFEST: &str = include_str!("../web/manifest.webmanifest");
 
 /// No inline scripts or styles anywhere, so the policy can be strict: an
@@ -64,6 +66,9 @@ pub fn asset(path: &str) -> Option<Response> {
         "/" | "/index.html" => (INDEX, "text/html; charset=utf-8", "no-cache"),
         "/app.js" => (APP_JS, "text/javascript; charset=utf-8", "no-cache"),
         "/app.css" => (APP_CSS, "text/css; charset=utf-8", "no-cache"),
+        // Secret chats: the encryption and its screens.
+        "/e2ee.js" => (E2EE_JS, "text/javascript; charset=utf-8", "no-cache"),
+        "/secret.js" => (SECRET_JS, "text/javascript; charset=utf-8", "no-cache"),
         // Service worker for notifications; at the root so its scope is the
         // whole site.
         "/sw.js" => (SW_JS, "text/javascript; charset=utf-8", "no-cache"),

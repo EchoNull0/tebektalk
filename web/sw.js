@@ -10,22 +10,24 @@ self.addEventListener("push", (ev) => {
     body: n.body || "",
     tag: n.tag || "tebektalk",
     renotify: true,
-    data: { channel_id: n.channel_id || null },
+    data: { channel_id: n.channel_id || null, secret_chat: n.secret_chat || null },
   }));
 });
 
 self.addEventListener("notificationclick", (ev) => {
   ev.notification.close();
   const id = ev.notification.data && ev.notification.data.channel_id;
+  const secret = ev.notification.data && ev.notification.data.secret_chat;
   ev.waitUntil((async () => {
     const wins = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     for (const w of wins) {
       if (new URL(w.url).origin === self.location.origin) {
         await w.focus();
         if (id) w.postMessage({ open: id });
+        if (secret) w.postMessage({ open_secret: secret });
         return;
       }
     }
-    await self.clients.openWindow(id ? "/?c=" + id : "/");
+    await self.clients.openWindow(id ? "/?c=" + id : secret ? "/?s=" + secret : "/");
   })());
 });

@@ -282,7 +282,9 @@
   }
 
   /// Encrypts `text` (a string). Returns the new session state and the
-  /// message to send; keep the new state only once the message is stored.
+  /// message to send. Store the new state before sending: a message key
+  /// must never encrypt two different texts (resending the same message is
+  /// fine; the receiver ignores the copy).
   async function encrypt(session, text) {
     const s = copy(session);
     let mk;

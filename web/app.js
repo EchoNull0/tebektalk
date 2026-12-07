@@ -93,9 +93,12 @@ async function start() {
   if (asked) history.replaceState(null, "", "/");
   const wanted = asked && S.channels.get(asked)?.member ? asked : null;
   const first = wanted || keep || [...S.channels.values()].find((c) => c.member)?.id || null;
+  const askedSecret = Number(new URLSearchParams(location.search).get("s"));
+  if (askedSecret) history.replaceState(null, "", "/");
   await openChannel(first);
   connect();
   setupPush();
+  if (window.Secret) window.Secret.start(askedSecret || null);
 }
 
 function showLogin() {
@@ -132,6 +135,7 @@ $("login-form").addEventListener("submit", async (ev) => {
 });
 
 $("logout").addEventListener("click", async () => {
+  if (window.Secret) window.Secret.stop();
   // The next person on this browser must not get this one's notifications.
   try { await pushOff(); } catch (_) { /* best effort */ }
   try { await api("POST", "/api/logout", {}); } catch (_) { /* signed out anyway */ }
@@ -215,6 +219,8 @@ if (pushSupported) {
   navigator.serviceWorker.addEventListener("message", (ev) => {
     const id = ev.data && ev.data.open;
     if (id && S.channels.get(id)?.member) openChannel(id);
+    const secret = ev.data && ev.data.open_secret;
+    if (secret && window.Secret) window.Secret.open(secret);
   });
 }
 
@@ -290,6 +296,11 @@ function apply(ev) {
       break;
     }
     case "user_created": S.users.set(d.id, d); renderSidebar(); break;
+    case "secret_chat_started":
+    case "secret_chat_ended":
+    case "secret_message":
+      if (window.Secret) window.Secret.onEvent(ev.kind, d);
+      break;
   }
 }
 
@@ -308,6 +319,7 @@ function renderSidebar() {
     .sort((a, b) => a.display_name.localeCompare(b.display_name))
     .map((u) => el("option", { value: String(u.id), text: u.display_name })));
   sel.value = prev;
+  if (window.Secret) window.Secret.renderList();
 }
 
 function fillList(ul, chans) {
@@ -367,6 +379,7 @@ function renderHeader() {
 }
 
 async function openChannel(id) {
+  if (window.Secret) window.Secret.close();
   S.current = id;
   renderSidebar();
   renderHeader();

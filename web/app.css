@@ -81,6 +81,18 @@ mark { background: #ffe9a8; color: inherit; border-radius: 2px; }
 #thread-root { border-bottom: 1px solid #e3e5e8; padding-bottom: .4em; margin-bottom: .4em; }
 #sidebar .badge { float: right; background: #d93f3f; color: #fff; border-radius: 8px; font-size: .75em; padding: 0 .45em; margin-top: .2em; }
 #join-bar { padding: .8em 1em; border-top: 1px solid #e3e5e8; }
+/* secret chats */
+#secret { display: grid; grid-template-rows: auto auto auto 1fr auto auto; min-height: 0; }
+#secret > header { display: flex; flex-wrap: wrap; align-items: baseline; gap: .8em; padding: .6em 1em; border-bottom: 1px solid #e3e5e8; }
+#secret h1 { font-size: 1.1em; margin: 0; }
+#secret-search-form { margin-left: auto; }
+#secret > .note { margin: .4em 1em 0; }
+#secret-scroller { overflow-y: auto; padding: .5em 1em; }
+#secret-composer { display: flex; gap: .5em; padding: .6em 1em; border-top: 1px solid #e3e5e8; }
+#secret-composer textarea { flex: 1; resize: vertical; }
+#secret-messages .own .body { color: #1d3d6b; }
+.note { color: #6b717c; font-size: .85em; }
+#secret-ended { padding: .6em 1em; border-top: 1px solid #e3e5e8; margin: 0; }
 @media (max-width: 640px) {
   #app { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
   #sidebar { max-height: 40vh; }

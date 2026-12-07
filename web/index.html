@@ -6,7 +6,9 @@
 <title>Tebektalk</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="stylesheet" href="/app.css">
+<script src="/e2ee.js" defer></script>
 <script src="/app.js" defer></script>
+<script src="/secret.js" defer></script>
 </head>
 <body>
 <main id="login" hidden>
@@ -41,6 +43,13 @@
       <button type="submit">Open</button>
     </form>
     <ul id="dms"></ul>
+    <h2>Secret chats</h2>
+    <form id="new-secret" hidden>
+      <select id="new-secret-user" aria-label="Person for a secret chat"></select>
+      <button type="submit">Start</button>
+    </form>
+    <p id="secret-note" class="note"></p>
+    <ul id="secrets"></ul>
     <h2>Other channels</h2>
     <ul id="browse"></ul>
   </nav>
@@ -59,6 +68,22 @@
       <button type="submit">Send</button>
     </form>
     <div id="join-bar" hidden><button id="join" type="button">Join this channel</button></div>
+  </section>
+  <section id="secret" hidden aria-label="Secret chat">
+    <header><h1 id="secret-title"></h1>
+      <button id="secret-safety" type="button" class="link">Safety number</button>
+      <button id="secret-end" type="button" class="link">End chat</button>
+      <form id="secret-search-form" role="search"><input id="secret-search" type="search" placeholder="Search this chat (on this device)" aria-label="Search this secret chat"></form></header>
+    <p id="secret-info" class="note">End-to-end encrypted: only this device and the other person's device can read these messages. They are kept only in this browser.</p>
+    <p id="secret-safety-text" class="note" hidden></p>
+    <div id="secret-scroller">
+      <ol id="secret-messages" class="messages"></ol>
+    </div>
+    <form id="secret-composer">
+      <textarea id="secret-compose" rows="2" placeholder="Secret message" aria-label="Secret message"></textarea>
+      <button type="submit">Send</button>
+    </form>
+    <p id="secret-ended" class="note" hidden>This secret chat has ended. <button id="secret-forget" type="button" class="link">Delete it from this device</button></p>
   </section>
   <aside id="search" class="panel" hidden aria-label="Search results">
     <header><h2 id="search-title">Search</h2><button id="search-close" type="button" class="link" aria-label="Close search">✕</button></header>
