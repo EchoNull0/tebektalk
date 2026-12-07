@@ -10,6 +10,7 @@
 <script src="/app.js" defer></script>
 <script src="/secret.js" defer></script>
 <script src="/admin.js" defer></script>
+<script src="/avatar.js" defer></script>
 <script src="/call.js" defer></script>
 </head>
 <body>
@@ -100,9 +101,11 @@
     <header><h2 id="call-title"></h2><span id="call-status" role="status"></span></header>
     <div id="call-tiles" class="call-tiles"></div>
     <video id="call-self" class="self" autoplay playsinline muted></video>
+    <canvas id="call-self-avatar" class="self" hidden></canvas>
     <footer>
       <button id="call-mute" type="button">Mute</button>
       <button id="call-camera" type="button">Camera off</button>
+      <button id="call-avatar" type="button">Avatar</button>
       <button id="call-hangup" type="button" class="danger">Hang up</button>
     </footer>
   </section>

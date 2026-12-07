@@ -485,6 +485,23 @@ try:
         poll(a, playing)
         poll(b, playing)
         check("a video call connects both ways", True)
+        # Avatar mode: ana's camera stops going out; ben sees a drawn face
+        # whose mouth moves with ana's (fake, beeping) microphone.
+        ana_id = a.evaluate("S.me.id")
+        poll(a, "Avatar.state().videoSending === 1")
+        a.click("#call-avatar")
+        poll(a, "Avatar.state().videoSending === 0")
+        seen = f"(r => r && r.on && r.max > 0.05)(Avatar.state().remote[{ana_id}])"
+        poll(b, seen)
+        tile = f'#call-tiles [data-user="{ana_id}"]'
+        check("avatar mode: no camera sent, the avatar moves for the other side",
+              b.locator(f"{tile} canvas.avatar").is_visible() and b.locator(f"{tile} video").is_hidden()
+              and a.locator("#call-self-avatar").is_visible())
+        a.click("#call-avatar")
+        poll(a, "Avatar.state().videoSending === 1")
+        poll(b, f"!Avatar.state().remote[{ana_id}].on")
+        check("leaving avatar mode brings the camera back",
+              b.locator(f"{tile} video").is_visible() and b.locator(f"{tile} canvas.avatar").is_hidden())
         a.click("#call-hangup")
         expect(b.locator("#call")).to_be_hidden(timeout=T)
         check("hanging up ends the call for both", a.locator("#call").is_hidden())

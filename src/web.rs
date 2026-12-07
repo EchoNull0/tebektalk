@@ -10,6 +10,7 @@ const E2EE_JS: &str = include_str!("../web/e2ee.js");
 const SECRET_JS: &str = include_str!("../web/secret.js");
 const ADMIN_JS: &str = include_str!("../web/admin.js");
 const CALL_JS: &str = include_str!("../web/call.js");
+const AVATAR_JS: &str = include_str!("../web/avatar.js");
 const MANIFEST: &str = include_str!("../web/manifest.webmanifest");
 
 /// No inline scripts or styles anywhere, so the policy can be strict: an
@@ -73,6 +74,7 @@ pub fn asset(path: &str) -> Option<Response> {
         "/secret.js" => (SECRET_JS, "text/javascript; charset=utf-8", "no-cache"),
         "/admin.js" => (ADMIN_JS, "text/javascript; charset=utf-8", "no-cache"),
         "/call.js" => (CALL_JS, "text/javascript; charset=utf-8", "no-cache"),
+        "/avatar.js" => (AVATAR_JS, "text/javascript; charset=utf-8", "no-cache"),
         // Service worker for notifications; at the root so its scope is the
         // whole site.
         "/sw.js" => (SW_JS, "text/javascript; charset=utf-8", "no-cache"),

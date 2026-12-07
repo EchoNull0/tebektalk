@@ -37,6 +37,8 @@
     p = { pc, pending: [] };
     C.peers.set(id, p);
     for (const t of C.local.getTracks()) pc.addTrack(t, C.local);
+    // Before the offer, so the avatar channel is part of it.
+    Avatar.attach(id, pc);
     pc.ontrack = (ev) => { peerVideo(id).srcObject = ev.streams[0]; };
     pc.onicecandidate = (ev) => { if (ev.candidate) signal(id, { candidate: ev.candidate.toJSON() }); };
     pc.onconnectionstatechange = () => {
@@ -54,6 +56,7 @@
   function dropPeer(id) {
     const p = C.peers.get(id);
     if (!p) return;
+    Avatar.detach(id);
     p.pc.close();
     C.peers.delete(id);
     const tile = document.querySelector(`#call-tiles [data-user="${id}"]`);
@@ -121,6 +124,7 @@
 
   function teardown() {
     for (const id of [...C.peers.keys()]) dropPeer(id);
+    Avatar.reset();
     if (C.local) for (const t of C.local.getTracks()) t.stop();
     C.local = null;
     C.call = null;
@@ -209,6 +213,7 @@
     for (const t of C.local.getAudioTracks()) t.enabled = !t.enabled;
     render();
   });
+  $("call-avatar").addEventListener("click", () => Avatar.toggle());
   $("call-camera").addEventListener("click", () => {
     for (const t of C.local.getVideoTracks()) t.enabled = !t.enabled;
     render();
@@ -219,6 +224,12 @@
         method: "POST", headers: { "content-type": "application/json" }, body: "{}", keepalive: true,
       });
     }
+  });
+
+  Avatar.init({
+    peers: () => C.peers,
+    local: () => C.local,
+    tile: (id) => peerVideo(id).parentElement,
   });
 
   window.Call = {
