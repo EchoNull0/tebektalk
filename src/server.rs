@@ -223,7 +223,7 @@ async fn search_upkeep(store: Arc<Store>, hub: Arc<crate::signal::Hub>) {
     loop {
         tick.tick().await;
         n += 1;
-        if n % 20 == 0 {
+        if n.is_multiple_of(20) {
             // People in a call whose chat is closed everywhere (browser gone
             // without hanging up) are taken out; empty calls end.
             let s = store.clone();
