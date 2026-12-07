@@ -42,7 +42,7 @@ impl Response {
     }
 }
 
-fn from_err(e: Error) -> Response {
+pub(crate) fn from_err(e: Error) -> Response {
     match e {
         Error::NotFound => Response::error(404, "not found"),
         Error::Forbidden => Response::error(403, "forbidden"),

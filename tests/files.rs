@@ -758,3 +758,213 @@ async fn peer_to_peer_files_pass_signals_only_between_allowed_people() {
     .await;
     assert_eq!(signal(tb.clone(), aid, json!({})).await.status, 404);
 }
+
+async fn upload_thumb(addr: &str, token: &str, path: &str, ctype: &str, data: &[u8]) -> Reply {
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
+         Authorization: Bearer {token}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n",
+        data.len()
+    );
+    raw(addr, &head, data).await
+}
+
+#[tokio::test]
+async fn picture_previews_from_the_uploader_only() {
+    let s = start("thumbs", true).await;
+    let (ta, _) = login(&s.addr, &s.store, "ana", Role::Member).await;
+    let (tb, bid) = login(&s.addr, &s.store, "ben", Role::Member).await;
+    let (tc, _) = login(&s.addr, &s.store, "cat", Role::Member).await;
+    let ch = post_json(
+        &s.addr,
+        &ta,
+        "/api/channels",
+        &json!({"name": "team", "private": true}),
+    )
+    .await
+    .json()["id"]
+        .as_i64()
+        .unwrap();
+    post_json(
+        &s.addr,
+        &ta,
+        &format!("/api/channels/{ch}/members"),
+        &json!({"user_id": bid}),
+    )
+    .await;
+    let pic = upload(&s.addr, &ta, ch, "a.jpg", "image/jpeg", &[1u8; 5000])
+        .await
+        .json();
+    let fid = pic["id"].as_i64().unwrap();
+    assert!(pic.get("thumb").is_none());
+    let path = format!("/api/thumbs/{fid}?w=4000&h=3000");
+    let small = b"RIFF....WEBPVP8 tiny";
+
+    // Refused: someone else, bad type, no size, too large, a non-picture.
+    assert_eq!(
+        upload_thumb(&s.addr, &tb, &path, "image/webp", small)
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        upload_thumb(&s.addr, &ta, &path, "image/svg+xml", small)
+            .await
+            .status,
+        400
+    );
+    assert_eq!(
+        upload_thumb(&s.addr, &ta, &path, "image/gif", small)
+            .await
+            .status,
+        400
+    );
+    let no_size = format!("/api/thumbs/{fid}?w=4000");
+    assert_eq!(
+        upload_thumb(&s.addr, &ta, &no_size, "image/webp", small)
+            .await
+            .status,
+        400
+    );
+    let huge = format!("/api/thumbs/{fid}?w=0&h=3000");
+    assert_eq!(
+        upload_thumb(&s.addr, &ta, &huge, "image/webp", small)
+            .await
+            .status,
+        400
+    );
+    let big = vec![0u8; tebektalk::files::MAX_THUMB as usize + 1];
+    assert_eq!(
+        upload_thumb(&s.addr, &ta, &path, "image/webp", &big)
+            .await
+            .status,
+        413
+    );
+    let doc = upload(&s.addr, &ta, ch, "a.txt", "text/plain", b"hello")
+        .await
+        .json();
+    let doc_path = format!("/api/thumbs/{}?w=10&h=10", doc["id"]);
+    assert_eq!(
+        upload_thumb(&s.addr, &ta, &doc_path, "image/webp", small)
+            .await
+            .status,
+        400
+    );
+    let gif = upload(&s.addr, &ta, ch, "a.gif", "image/gif", b"GIF89a")
+        .await
+        .json();
+    let gif_path = format!("/api/thumbs/{}?w=10&h=10", gif["id"]);
+    assert_eq!(
+        upload_thumb(&s.addr, &ta, &gif_path, "image/webp", small)
+            .await
+            .status,
+        400
+    );
+    // Only the pictures and the text file are on disk: refused previews are gone.
+    assert_eq!(stored_files(&s.dir).len(), 3);
+
+    let r = upload_thumb(&s.addr, &ta, &path, "image/webp", small).await;
+    assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+    let f = r.json();
+    assert_eq!(
+        (f["thumb"].clone(), f["w"].clone(), f["h"].clone()),
+        (json!(true), json!(4000), json!(3000))
+    );
+    // One per picture.
+    assert_eq!(
+        upload_thumb(&s.addr, &ta, &path, "image/webp", small)
+            .await
+            .status,
+        409
+    );
+    assert_eq!(stored_files(&s.dir).len(), 4);
+
+    // Before posting: only the uploader sees it.
+    let r = get(&s.addr, &ta, &format!("/api/thumbs/{fid}")).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, small);
+    assert_eq!(
+        get(&s.addr, &tb, &format!("/api/thumbs/{fid}"))
+            .await
+            .status,
+        404
+    );
+
+    let m = post_json(
+        &s.addr,
+        &ta,
+        "/api/messages",
+        &json!({"channel_id": ch, "body": "", "file_ids": [fid]}),
+    )
+    .await
+    .json();
+    assert_eq!(m["files"][0]["thumb"], true);
+    assert_eq!(m["files"][0]["w"], 4000);
+    let mid = m["id"].as_i64().unwrap();
+    // Posted: no more changes.
+    assert_eq!(
+        upload_thumb(&s.addr, &ta, &path, "image/webp", small)
+            .await
+            .status,
+        404
+    );
+
+    let r = get(&s.addr, &tb, &format!("/api/thumbs/{fid}")).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, small);
+    assert_eq!(r.header("content-type").as_deref(), Some("image/webp"));
+    assert_eq!(
+        r.header("x-content-type-options").as_deref(),
+        Some("nosniff")
+    );
+    assert!(
+        r.header("content-security-policy")
+            .unwrap()
+            .contains("sandbox")
+    );
+    assert_eq!(
+        get(&s.addr, &tc, &format!("/api/thumbs/{fid}"))
+            .await
+            .status,
+        404
+    );
+    // Pictures without a preview have none to serve.
+    assert_eq!(
+        get(&s.addr, &ta, &format!("/api/thumbs/{}", gif["id"]))
+            .await
+            .status,
+        404
+    );
+
+    // Deleting the message removes picture and preview.
+    let r = post_json(
+        &s.addr,
+        &ta,
+        &format!("/api/messages/{mid}/delete"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        get(&s.addr, &ta, &format!("/api/thumbs/{fid}"))
+            .await
+            .status,
+        404
+    );
+    assert_eq!(stored_files(&s.dir).len(), 2);
+    // Unposted uploads with previews are pruned with them.
+    let p2 = upload(&s.addr, &ta, ch, "b.png", "image/png", &[2u8; 100])
+        .await
+        .json();
+    let r = upload_thumb(
+        &s.addr,
+        &ta,
+        &format!("/api/thumbs/{}?w=9&h=9", p2["id"]),
+        "image/png",
+        small,
+    )
+    .await;
+    assert_eq!(r.status, 201);
+    assert_eq!(stored_files(&s.dir).len(), 4);
+    assert_eq!(s.store.prune_pending_files(-1).unwrap(), 3);
+    assert!(stored_files(&s.dir).is_empty());
+}

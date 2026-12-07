@@ -128,6 +128,12 @@ e-mail, else by user name. Or give one a password:
   GIF and WebP images, MP4 and WebM video, and MP3, M4A, Ogg, WebM and WAV
   audio are shown or played inline; everything else is a download. Files
   live under `DATA/files`.
+- Picture previews: for a large PNG, JPEG or WebP picture, the sender's
+  browser makes a preview (at most 640×480 and 128 KB) and stores it with
+  `POST /api/thumbs/ID?w=W&h=H` before posting, so phones load the preview
+  and only open the full picture when tapped. The server keeps the preview
+  as given and never decodes images itself; `GET /api/thumbs/ID` serves it
+  to the same readers. GIFs are shown whole to keep their animation.
 - Voice messages: the 🎤 button next to 📎 records from the microphone in
   the browser (Opus in WebM, or MP4 in Safari; up to five minutes) and
   attaches the clip like a chosen file, so it is sent with Send, with or

@@ -22,7 +22,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::watch;
 
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 /// Notification levels a member can choose for a channel.
 pub const NOTIFY_LEVELS: [&str; 3] = ["default", "all", "mute"];
@@ -34,6 +34,8 @@ pub const MAX_DM_MEMBERS: usize = 8;
 pub const MAX_REACTIONS: usize = 24;
 pub const MAX_THREAD_REPLIES: usize = 1000;
 pub const MAX_FILES_PER_MESSAGE: usize = 10;
+/// Largest width or height a picture with a preview may claim.
+pub const MAX_IMAGE_SIDE: i64 = 100_000;
 /// Largest file offered peer to peer (the bytes never reach the server; the
 /// limit only keeps the declared size sane for receiving browsers).
 pub const MAX_P2P_SIZE: i64 = 4 * 1024 * 1024 * 1024;
@@ -175,6 +177,8 @@ pub struct FileInfo {
     pub uploader: i64,
     /// "disk": bytes on this server; "p2p": only in the sender's browser.
     pub storage: String,
+    /// Key and type of the preview image, if the uploader's browser made one.
+    pub thumb: Option<(String, String)>,
 }
 
 pub fn valid_user_name(n: &str) -> bool {
@@ -1204,7 +1208,7 @@ impl Store {
         tx.execute("DELETE FROM reactions WHERE message_id = ?1", [message_id])?;
         tx.execute("DELETE FROM mentions WHERE message_id = ?1", [message_id])?;
         index_message(&tx, message_id, None)?;
-        let keys = take_files(&tx, "message_id = ?1", message_id)?;
+        let (_, keys) = take_files(&tx, "message_id = ?1", message_id)?;
         scrub_events(&tx, message_id, m.channel_id)?;
         let seq = emit_message_updated(&tx, message_id)?;
         let msg = message_json(&tx, message_id)?;
@@ -1430,7 +1434,8 @@ impl Store {
         let c = self.lock();
         let row: Option<(FileInfo, Option<i64>)> = c
             .query_row(
-                "SELECT key, name, mime, size, uploader, storage, message_id FROM files WHERE id = ?1",
+                "SELECT key, name, mime, size, uploader, storage, message_id, thumb_key, thumb_mime
+                 FROM files WHERE id = ?1",
                 [id],
                 |r| {
                     Ok((
@@ -1441,6 +1446,10 @@ impl Store {
                             size: r.get(3)?,
                             uploader: r.get(4)?,
                             storage: r.get(5)?,
+                            thumb: match (r.get(7)?, r.get(8)?) {
+                                (Some(k), Some(m)) => Some((k, m)),
+                                _ => None,
+                            },
                         },
                         r.get(6)?,
                     ))
@@ -1462,21 +1471,72 @@ impl Store {
         Ok(info)
     }
 
+    /// Stores the preview the uploader's browser made of their own picture,
+    /// already written under `key`, before it is posted. One per picture.
+    pub fn set_thumb(
+        &self,
+        actor: &User,
+        id: i64,
+        key: &str,
+        mime: &str,
+        width: i64,
+        height: i64,
+    ) -> Result<Value> {
+        if !crate::files::thumb_type(mime) {
+            return Err(Error::Invalid(
+                "preview type: image/png, image/jpeg or image/webp".into(),
+            ));
+        }
+        if !(1..=MAX_IMAGE_SIDE).contains(&width) || !(1..=MAX_IMAGE_SIDE).contains(&height) {
+            return Err(Error::Invalid(format!(
+                "w and h: the picture's size, 1 to {MAX_IMAGE_SIDE}"
+            )));
+        }
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let row: Option<(String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT mime, storage, thumb_key FROM files
+                 WHERE id = ?1 AND uploader = ?2 AND message_id IS NULL",
+                params![id, actor.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((orig, storage, old)) = row else {
+            return Err(Error::NotFound);
+        };
+        if storage != "disk" || !crate::files::thumb_type(&orig) {
+            return Err(Error::Invalid(
+                "only stored PNG, JPEG and WebP pictures get a preview".into(),
+            ));
+        }
+        if old.is_some() {
+            return Err(Error::Conflict("this picture already has a preview".into()));
+        }
+        tx.execute(
+            "UPDATE files SET thumb_key = ?1, thumb_mime = ?2, width = ?3, height = ?4 WHERE id = ?5",
+            params![key, mime, width, height, id],
+        )?;
+        let v = file_json(&tx, id)?;
+        tx.commit()?;
+        Ok(v)
+    }
+
     /// Removes uploads never attached to a message within `max_age_secs`.
     pub fn prune_pending_files(&self, max_age_secs: i64) -> Result<usize> {
-        let keys = {
+        let (n, keys) = {
             let mut c = self.lock();
             let tx = c.transaction()?;
-            let keys = take_files(
+            let (n, keys) = take_files(
                 &tx,
                 "message_id IS NULL AND created_at < ?1",
                 now() - max_age_secs,
             )?;
             tx.commit()?;
-            keys
+            (n, keys)
         };
         self.remove_blobs(&keys);
-        Ok(keys.len())
+        Ok(n)
     }
 
     fn remove_blobs(&self, keys: &[String]) {
@@ -2140,20 +2200,38 @@ fn migrate(c: &Connection) -> Result<()> {
             COMMIT;",
         )?;
     }
+    if v < 17 {
+        // Previews of uploaded pictures (`set_thumb`).
+        c.execute_batch(
+            "BEGIN;
+            ALTER TABLE files ADD COLUMN thumb_key TEXT;
+            ALTER TABLE files ADD COLUMN thumb_mime TEXT;
+            ALTER TABLE files ADD COLUMN width INTEGER;
+            ALTER TABLE files ADD COLUMN height INTEGER;
+            UPDATE meta SET value = '17' WHERE key = 'schema_version';
+            COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
 // ---- files ----
 
-/// Deletes file rows matching `cond` (with one parameter) and returns their
-/// keys, for removing the stored bytes after commit.
-fn take_files(c: &Connection, cond: &str, arg: i64) -> Result<Vec<String>> {
-    let mut st = c.prepare(&format!("SELECT key FROM files WHERE {cond}"))?;
-    let keys: Vec<String> = st
-        .query_map([arg], |r| r.get(0))?
+/// Deletes file rows matching `cond` (with one parameter) and returns how
+/// many, and their keys and preview keys, for removing the stored bytes
+/// after commit.
+fn take_files(c: &Connection, cond: &str, arg: i64) -> Result<(usize, Vec<String>)> {
+    let mut st = c.prepare(&format!("SELECT key, thumb_key FROM files WHERE {cond}"))?;
+    let rows: Vec<(String, Option<String>)> = st
+        .query_map([arg], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
     c.execute(&format!("DELETE FROM files WHERE {cond}"), [arg])?;
-    Ok(keys)
+    let n = rows.len();
+    let keys = rows
+        .into_iter()
+        .flat_map(|(k, t)| std::iter::once(k).chain(t))
+        .collect();
+    Ok((n, keys))
 }
 
 /// A file name for display and download: no path, no control characters,
@@ -2167,14 +2245,20 @@ pub fn clean_file_name(name: &str) -> String {
 
 fn file_json(c: &Connection, id: i64) -> Result<Value> {
     Ok(c.query_row(
-        "SELECT id, name, size, mime, storage, uploader FROM files WHERE id = ?1",
+        "SELECT id, name, size, mime, storage, uploader, thumb_key IS NOT NULL, width, height
+         FROM files WHERE id = ?1",
         [id],
         |r| {
-            Ok(
-                json!({"id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?,
-                      "size": r.get::<_, i64>(2)?, "type": r.get::<_, String>(3)?,
-                      "storage": r.get::<_, String>(4)?, "uploader": r.get::<_, i64>(5)?}),
-            )
+            let mut v = json!({"id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?,
+                  "size": r.get::<_, i64>(2)?, "type": r.get::<_, String>(3)?,
+                  "storage": r.get::<_, String>(4)?, "uploader": r.get::<_, i64>(5)?});
+            if r.get::<_, bool>(6)? {
+                // The picture's own size, so the page can keep room for it.
+                v["thumb"] = json!(true);
+                v["w"] = json!(r.get::<_, i64>(7)?);
+                v["h"] = json!(r.get::<_, i64>(8)?);
+            }
+            Ok(v)
         },
     )?)
 }

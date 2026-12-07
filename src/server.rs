@@ -340,6 +340,13 @@ async fn respond(
     if request_base.path == "/api/files" && request_base.method == "POST" {
         return Ok(upload(app, req, request_base).await);
     }
+    if request_base.path.starts_with("/api/thumbs/") {
+        match request_base.method.as_str() {
+            "POST" => return Ok(upload_thumb(app, req, request_base).await),
+            "GET" => return Ok(download_thumb(app, request_base).await),
+            _ => {}
+        }
+    }
     if request_base.path.starts_with("/api/files/") && request_base.method == "GET" {
         let range = header(&req, "range");
         let if_range = header(&req, "if-range");
@@ -536,6 +543,107 @@ async fn upload(app: Arc<App>, req: hyper::Request<Incoming>, r: Request) -> Hyp
             }
         }
     }
+}
+
+fn thumb_id(path: &str) -> Option<i64> {
+    path.strip_prefix("/api/thumbs/")?.parse().ok()
+}
+
+/// `POST /api/thumbs/ID?w=W&h=H`: the uploader's browser stores a small
+/// preview (PNG, JPEG or WebP, at most `MAX_THUMB` bytes) of its own picture
+/// `ID`, `W`×`H` pixels, before posting it. The server keeps the bytes as
+/// given and never decodes them; the preview is served like the picture.
+async fn upload_thumb(app: Arc<App>, req: hyper::Request<Incoming>, r: Request) -> HyperResponse {
+    let err = |status, msg: &str| build(Response::error(status, msg));
+    if !same_origin(r.origin.as_deref(), r.host.as_deref()) {
+        return err(403, "cross-origin request refused");
+    }
+    let Some(id) = thumb_id(&r.path) else {
+        return err(404, "not found");
+    };
+    let Some(user) = user_of(&app, &r).await else {
+        return err(401, "sign in first");
+    };
+    let Some(files) = app.store().files() else {
+        return err(404, "not found");
+    };
+    let mime = crate::files::clean_mime(r.content_type.as_deref());
+    if !crate::files::thumb_type(&mime) {
+        return err(400, "preview type: image/png, image/jpeg or image/webp");
+    }
+    let side = |n| query_param(&r.query, n).and_then(|v| v.parse::<i64>().ok());
+    let (Some(w), Some(h)) = (side("w"), side("h")) else {
+        return err(400, "w and h: the picture's size in pixels");
+    };
+    let max = crate::files::MAX_THUMB;
+    let too_large = || err(413, &format!("preview larger than {} KB", max / 1024));
+    if header(&req, "content-length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|n| n > max)
+    {
+        return too_large();
+    }
+    let key = match files.receive_max(req.into_body(), max).await {
+        Ok((k, _)) => k,
+        Err(crate::files::UploadError::TooLarge) => return too_large(),
+        Err(crate::files::UploadError::Empty) => return err(400, "empty file"),
+        Err(crate::files::UploadError::Io(e)) => {
+            eprintln!("preview upload failed: {e}");
+            return err(500, "could not store the file");
+        }
+    };
+    let store = app.store().clone();
+    let k = key.clone();
+    let set =
+        tokio::task::spawn_blocking(move || store.set_thumb(&user, id, &k, &mime, w, h)).await;
+    let refused = match set {
+        Ok(Ok(v)) => return build(Response::json(201, &v)),
+        Ok(Err(e)) => crate::api::from_err(e),
+        Err(_) => Response::error(500, "internal error"),
+    };
+    files.remove(&key);
+    build(refused)
+}
+
+/// `GET /api/thumbs/ID`: a picture's preview, for those who may read it.
+async fn download_thumb(app: Arc<App>, r: Request) -> HyperResponse {
+    let err = |status, msg: &str| build(Response::error(status, msg));
+    let Some(user) = user_of(&app, &r).await else {
+        return err(401, "sign in first");
+    };
+    let (Some(files), Some(id)) = (app.store().files(), thumb_id(&r.path)) else {
+        return err(404, "not found");
+    };
+    let store = app.store().clone();
+    let found = tokio::task::spawn_blocking(move || store.file_for_reader(&user, id)).await;
+    let Ok(Ok(crate::store::FileInfo {
+        thumb: Some((key, mime)),
+        ..
+    })) = found
+    else {
+        return err(404, "not found");
+    };
+    let bytes = match files.path(&key) {
+        Some(p) => tokio::fs::read(p).await,
+        None => return err(404, "not found"),
+    };
+    let bytes = match bytes {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("preview of file {id} missing on disk: {e}");
+            return err(404, "not found");
+        }
+    };
+    hyper::Response::builder()
+        .header("content-type", mime)
+        .header("content-length", bytes.len().to_string())
+        .header("content-disposition", "inline")
+        .header("x-content-type-options", "nosniff")
+        .header("content-security-policy", "default-src 'none'; sandbox")
+        .header("cross-origin-resource-policy", "same-origin")
+        .header("cache-control", "private, max-age=86400")
+        .body(full(bytes))
+        .unwrap_or_else(|_| build(Response::error(500, "internal error")))
 }
 
 /// `GET /api/files/ID[/NAME]`: the bytes, for those who may read the message.

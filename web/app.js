@@ -614,8 +614,16 @@ function messageItem(m, extraClass, inThread) {
       if (f.storage === "p2p") return directFileItem(f);
       const url = `/api/files/${f.id}/${encodeURIComponent(f.name)}`;
       if (["image/png", "image/jpeg", "image/gif", "image/webp"].includes(f.type)) {
-        return el("a", { href: url, target: "_blank", rel: "noopener", class: "image" },
-          el("img", { src: url, alt: f.name, loading: "lazy" }));
+        // The preview, sized ahead so the list does not jump; the link opens
+        // the full picture.
+        // (src last: an image starts loading as soon as it has one.)
+        const attrs = { alt: f.name, loading: "lazy", src: url };
+        if (f.thumb && window.Thumb) {
+          const [w, h] = Thumb.fit(f.w, f.h, 320, 240);
+          Object.assign(attrs, { width: String(w), height: String(h), src: `/api/thumbs/${f.id}` });
+        }
+        const img = el("img", attrs);
+        return el("a", { href: url, target: "_blank", rel: "noopener", class: "image" }, img);
       }
       if (["video/mp4", "video/webm"].includes(f.type)) {
         // Played in place; the server answers Range requests, so seeking works.
@@ -755,6 +763,8 @@ async function send(channelId, root, body, nonce, li, files) {
         f.id = o.id;
       } else {
         f.id = await uploadFile(channelId, f.file);
+        // A small preview, so a phone does not load the full picture.
+        await window.Thumb?.attach(f.id, f.file);
       }
     }
     const m = await api("POST", "/api/messages", {

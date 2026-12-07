@@ -422,6 +422,32 @@ try:
         check("an attached video loads in place for the other person", True)
         expect(a.locator("#composer .chip")).to_have_count(0, timeout=T)
 
+        # a large picture is shown as a small preview made in the sender's page;
+        # the link still opens the full picture
+        big = bytes(a.evaluate("""async () => {
+          const c = document.createElement('canvas'); c.width = 2000; c.height = 1500;
+          const g = c.getContext('2d');
+          for (let i = 0; i < 40; i++) { g.fillStyle = `hsl(${i * 9},70%,50%)`; g.fillRect(i * 50, 0, 50, 1500); }
+          const b = await new Promise((r) => c.toBlob(r, 'image/png'));
+          return [...new Uint8Array(await b.arrayBuffer())];
+        }"""))
+        a.set_input_files("#composer input[type=file]", files=[
+            {"name": "큰 사진.png", "mimeType": "image/png", "buffer": big},
+        ])
+        expect(a.locator("#composer .chip")).to_have_count(1, timeout=T)
+        a.fill("#compose", "사진 보냅니다")
+        a.press("#compose", "Enter")
+        pmsg = b.locator("#messages li", has=b.locator(".body", has_text="사진 보냅니다"))
+        pimg = pmsg.locator(".files a.image img")
+        expect(pimg).to_have_attribute("src", re.compile(r"^/api/thumbs/\d+$"), timeout=T)
+        expect(pimg).to_have_attribute("width", "320", timeout=T)
+        expect(pimg).to_have_attribute("height", "240", timeout=T)
+        expect(pmsg.locator(".files a.image")).to_have_attribute("href", re.compile(r"^/api/files/\d+/"), timeout=T)
+        poll(b, """(() => { const i = [...document.querySelectorAll('#messages .files a.image img')].pop();
+                  return i && i.complete && i.naturalWidth === 640 && i.naturalHeight === 480; })()""")
+        check("a large picture arrives as a 640×480 preview linking to the original", True)
+        expect(a.locator("#composer .chip")).to_have_count(0, timeout=T)
+
         # a voice clip plays in place too: record WebM audio from an oscillator
         clip = bytes(a.evaluate("""async () => {
           const ctx = new AudioContext(); const osc = ctx.createOscillator();

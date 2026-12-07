@@ -13,6 +13,17 @@ use tokio::io::AsyncWriteExt;
 
 pub const DEFAULT_MAX_UPLOAD: u64 = 25 * 1024 * 1024;
 
+/// Largest preview image a browser may store next to an uploaded picture.
+/// Previews are made by the uploader's browser (at most 640×480), so the
+/// server never decodes an image itself.
+pub const MAX_THUMB: u64 = 128 * 1024;
+
+/// Pictures that get a preview, which is itself one of these types. GIFs
+/// keep their animation by being shown whole.
+pub fn thumb_type(mime: &str) -> bool {
+    matches!(mime, "image/png" | "image/jpeg" | "image/webp")
+}
+
 #[derive(Debug)]
 pub struct Files {
     dir: PathBuf,
@@ -60,9 +71,18 @@ impl Files {
 
     /// Streams a request body to disk. Returns the new key and the size.
     pub async fn receive(&self, body: Incoming) -> Result<(String, u64), UploadError> {
+        self.receive_max(body, self.max_upload).await
+    }
+
+    /// Like `receive`, with a smaller limit (previews).
+    pub async fn receive_max(
+        &self,
+        body: Incoming,
+        max: u64,
+    ) -> Result<(String, u64), UploadError> {
         let key = random_token();
         let tmp = self.dir.join("tmp").join(&key);
-        let r = self.write(body, &tmp).await;
+        let r = self.write(body, &tmp, max).await;
         let size = match r {
             Ok(n) => n,
             Err(e) => {
@@ -84,7 +104,7 @@ impl Files {
         Ok((key, size))
     }
 
-    async fn write(&self, body: Incoming, tmp: &Path) -> Result<u64, UploadError> {
+    async fn write(&self, body: Incoming, tmp: &Path, max: u64) -> Result<u64, UploadError> {
         let io = |e: std::io::Error| UploadError::Io(e.to_string());
         let mut f = tokio::fs::File::create(tmp).await.map_err(io)?;
         let mut stream = BodyStream::new(body);
@@ -95,7 +115,7 @@ impl Files {
                 continue;
             };
             size += data.len() as u64;
-            if size > self.max_upload {
+            if size > max {
                 return Err(UploadError::TooLarge);
             }
             f.write_all(&data).await.map_err(io)?;
@@ -279,6 +299,8 @@ mod tests {
         );
         assert_eq!(clean_mime(None), "application/octet-stream");
         assert!(!inline_type("image/svg+xml"));
+        assert!(thumb_type("image/jpeg") && thumb_type("image/webp"));
+        assert!(!thumb_type("image/gif") && !thumb_type("image/svg+xml"));
         assert!(inline_type("video/mp4") && inline_type("video/webm"));
         assert!(!inline_type("video/quicktime") && !inline_type("video/x-msvideo"));
         assert!(
