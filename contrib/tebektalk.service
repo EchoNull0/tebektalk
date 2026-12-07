@@ -7,7 +7,7 @@
 #
 # Certificates: give the account read access (e.g. a deploy hook that copies
 # them to /var/lib/tebektalk/tls), or put a TLS proxy in front and use
-# --behind-tls-proxy with a loopback --listen.
+# --behind-tls-proxy --trusted-proxies 127.0.0.1 with a loopback --listen.
 [Unit]
 Description=Tebektalk team chat
 After=network-online.target

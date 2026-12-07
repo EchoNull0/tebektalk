@@ -39,6 +39,11 @@ restart):
 or, if a TLS reverse proxy in front already encrypts, say so with
 `--behind-tls-proxy`. With neither, it refuses any `--listen` address but
 loopback, so a forgotten setting never serves plain HTTP to the network.
+Behind a proxy, also name it with `--trusted-proxies 127.0.0.1` (addresses
+or CIDR ranges, comma-separated): failed sign-in limits then count each
+client's address from `X-Forwarded-For` instead of lumping everyone under
+the proxy's. Only the right-most entry the listed proxies vouch for is
+used, and the header is ignored from anyone else.
 Over HTTPS, responses carry HSTS and cookies are `Secure`.
 
 For a real server, run it under its own account (it refuses root) with

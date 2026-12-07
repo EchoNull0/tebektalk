@@ -740,6 +740,53 @@ async fn repeated_wrong_passwords_are_slowed_down() {
 }
 
 #[tokio::test]
+async fn sign_in_limit_follows_the_client_behind_a_trusted_proxy() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let app = tebektalk::server::App::new(store.clone());
+    let _ = app
+        .trusted_proxies
+        .set(tebektalk::proxy::TrustedProxies::parse("127.0.0.1").unwrap());
+    tokio::spawn(tebektalk::server::serve(listener, app));
+    add_user(&store, "ana", Role::Member);
+    let bad = json!({"name": "ana", "password": "wrong-wrong"});
+    // One client behind the proxy uses up its address limit...
+    let from_a = [("X-Forwarded-For", "203.0.113.7")];
+    for _ in 0..tebektalk::limit::IP_FAILURES {
+        let (st, _, _) = http(&addr, "POST", "/api/login", None, Some(&bad), &from_a).await;
+        assert_eq!(st, 401);
+    }
+    let (st, _, _) = http(&addr, "POST", "/api/login", None, Some(&bad), &from_a).await;
+    assert_eq!(st, 429);
+    // ...and cannot dodge it by writing its own entry on the left.
+    let spoof = [("X-Forwarded-For", "198.51.100.1, 203.0.113.7")];
+    let (st, _, _) = http(&addr, "POST", "/api/login", None, Some(&bad), &spoof).await;
+    assert_eq!(st, 429);
+    // Another client behind the same proxy still signs in.
+    let good = json!({"name": "ana", "password": "password-123"});
+    let from_b = [("X-Forwarded-For", "203.0.113.8")];
+    let (st, _, _) = http(&addr, "POST", "/api/login", None, Some(&good), &from_b).await;
+    assert_eq!(st, 200);
+}
+
+#[tokio::test]
+async fn forwarded_for_is_ignored_without_trusted_proxies() {
+    let s = start().await;
+    add_user(&s.store, "ana", Role::Member);
+    let bad = json!({"name": "ana", "password": "wrong-wrong"});
+    for i in 0..tebektalk::limit::IP_FAILURES {
+        let xff = format!("203.0.113.{i}");
+        let h = [("X-Forwarded-For", xff.as_str())];
+        let (st, _, _) = http(&s.addr, "POST", "/api/login", None, Some(&bad), &h).await;
+        assert_eq!(st, 401);
+    }
+    let h = [("X-Forwarded-For", "203.0.113.200")];
+    let (st, _, _) = http(&s.addr, "POST", "/api/login", None, Some(&bad), &h).await;
+    assert_eq!(st, 429);
+}
+
+#[tokio::test]
 async fn web_client_is_served_with_a_strict_policy() {
     let s = start().await;
     let mut st = TcpStream::connect(&s.addr).await.unwrap();

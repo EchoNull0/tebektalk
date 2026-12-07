@@ -12,6 +12,7 @@ pub mod inquiry;
 pub mod limit;
 pub mod mail;
 pub mod oidc;
+pub mod proxy;
 pub mod server;
 pub mod signal;
 pub mod store;

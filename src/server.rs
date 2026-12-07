@@ -39,6 +39,8 @@ pub struct App {
     feed: std::sync::OnceLock<Feed>,
     /// Avatar face tracking for browsers, when the server has the kit.
     pub avatar_kit: std::sync::OnceLock<crate::avatar_kit::Kit>,
+    /// Reverse proxies whose `X-Forwarded-For` names the client.
+    pub trusted_proxies: std::sync::OnceLock<crate::proxy::TrustedProxies>,
 }
 
 impl App {
@@ -54,6 +56,7 @@ impl App {
             },
             feed: std::sync::OnceLock::new(),
             avatar_kit: std::sync::OnceLock::new(),
+            trusted_proxies: std::sync::OnceLock::new(),
         })
     }
     fn store(&self) -> &Arc<Store> {
@@ -280,6 +283,16 @@ async fn respond(
     if req.uri().path() == "/api/ws" {
         return Ok(websocket(app, req).await);
     }
+    let peer = match app.trusted_proxies.get() {
+        Some(t) => t.client_ip(
+            peer,
+            req.headers()
+                .get_all("x-forwarded-for")
+                .iter()
+                .filter_map(|v| v.to_str().ok()),
+        ),
+        None => peer,
+    };
     let request_base = Request {
         method: req.method().to_string(),
         path: req.uri().path().to_string(),

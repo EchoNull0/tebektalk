@@ -7,6 +7,7 @@ const USAGE: &str = "usage:
   tebektalk serve [--data DIR] [--listen ADDR] [--max-upload-mb N]
                   [--tls-cert FILE --tls-key FILE [--redirect-http ADDR] | --behind-tls-proxy]
                       (without either, only a loopback --listen address is allowed)
+                  [--trusted-proxies CIDRS]   (proxies whose X-Forwarded-For names the client)
                   [--stun UDP-ADDR] [--ice-servers JSON]
                   [--avatar-kit DIR]   (face tracking for avatars; tools/fetch-avatar-kit.sh)
                   [--inquiry-email TO --inquiry-from FROM [--inquiry-scenario FILE]
@@ -365,6 +366,11 @@ fn main() {
                 let kit = tebektalk::avatar_kit::Kit::load(std::path::Path::new(&dir))
                     .unwrap_or_else(|e| die(&format!("--avatar-kit: {e}")));
                 let _ = app.avatar_kit.set(kit);
+            }
+            if let Some(list) = opt(&args, "--trusted-proxies") {
+                let t = tebektalk::proxy::TrustedProxies::parse(&list)
+                    .unwrap_or_else(|e| die(&format!("--trusted-proxies: {e}")));
+                let _ = app.trusted_proxies.set(t);
             }
             let mailer = setup_inquiries(&args, &app);
             setup_oidc(&args, &app);
