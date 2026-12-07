@@ -157,7 +157,7 @@ pub async fn redirect_to_https(listener: TcpListener, https_port: u16) {
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn serve_with(listener: TcpListener, app: Arc<App>, tls: Option<tokio_rustls::TlsAcceptor>) {
-    tokio::spawn(search_upkeep(app.store().clone()));
+    tokio::spawn(search_upkeep(app.store().clone(), app.api.hub.clone()));
     let mut shutdown = Box::pin(tokio::signal::ctrl_c());
     loop {
         let (stream, peer) = tokio::select! {
@@ -217,12 +217,30 @@ const MERGE_PAGES: u32 = 32;
 
 /// Keeps the search index merged, a small step at a time, so posting never
 /// does a large merge itself; hourly, drops expired secret messages.
-async fn search_upkeep(store: Arc<Store>) {
+async fn search_upkeep(store: Arc<Store>, hub: Arc<crate::signal::Hub>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut n: u64 = 0;
     loop {
         tick.tick().await;
         n += 1;
+        if n % 20 == 0 {
+            // People in a call whose chat is closed everywhere (browser gone
+            // without hanging up) are taken out; empty calls end.
+            let s = store.clone();
+            let h = hub.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                for call in s.active_calls().unwrap_or_default() {
+                    let id = call["id"].as_i64().unwrap_or(0);
+                    for u in call["active"].as_array().into_iter().flatten() {
+                        let u = u.as_i64().unwrap_or(0);
+                        if !h.online(u) {
+                            let _ = s.drop_from_call(id, u);
+                        }
+                    }
+                }
+            })
+            .await;
+        }
         if n % 3600 == 1 {
             // Hourly: secret messages no device fetched in time.
             let s = store.clone();

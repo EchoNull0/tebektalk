@@ -9,8 +9,10 @@
 use crate::util::{now, now_ms, random_token, token_hash};
 
 mod admin;
+mod calls;
 mod import;
 mod secret;
+pub use calls::MAX_IN_CALL;
 pub use import::{Import, ImportChannel, ImportMessage, ImportReport, ImportUser, channel_name};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 pub use secret::{MAX_CIPHERTEXT, MAX_DEVICES, MAX_PREKEYS};
@@ -20,7 +22,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::watch;
 
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 /// Push subscriptions kept per user (browsers and devices); the oldest go.
 pub const MAX_PUSH_SUBS: i64 = 10;
 pub const MAX_BODY_CHARS: usize = 8000;
@@ -593,18 +595,18 @@ impl Store {
     pub fn take_push_batch(&self, n: usize) -> Result<Vec<PushJob>> {
         let mut c = self.lock();
         let tx = c.transaction()?;
-        type Queued = (i64, i64, Option<i64>, Option<i64>);
+        type Queued = (i64, i64, Option<i64>, Option<i64>, Option<i64>);
         let queued: Vec<Queued> = {
             let mut st = tx.prepare(
-                "SELECT id, user_id, message_id, secret_chat FROM push_queue ORDER BY id LIMIT ?1",
+                "SELECT id, user_id, message_id, secret_chat, call_id FROM push_queue ORDER BY id LIMIT ?1",
             )?;
             st.query_map([n as i64], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })?
             .collect::<std::result::Result<_, _>>()?
         };
         let mut jobs = Vec::new();
-        for (qid, uid, mid, secret_chat) in queued {
+        for (qid, uid, mid, secret_chat, call_id) in queued {
             tx.execute("DELETE FROM push_queue WHERE id = ?1", [qid])?;
             let subs: Vec<PushSub> = {
                 let mut st = tx.prepare_cached(
@@ -623,6 +625,29 @@ impl Store {
                 .collect::<std::result::Result<_, _>>()?
             };
             if subs.is_empty() {
+                continue;
+            }
+            if let Some(call_id) = call_id {
+                // Still ringing: the call goes on and they have not joined.
+                let v = calls::call_json(&tx, call_id)?;
+                let joined = v["active"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| *x == uid));
+                if v["ended_at"].is_null() && !joined {
+                    let caller = get_user(&tx, v["started_by"].as_i64().unwrap_or(0))
+                        .map(|u| u.display_name)
+                        .unwrap_or_default();
+                    jobs.push(PushJob {
+                        user_id: uid,
+                        always: false,
+                        note: PushNote::Call {
+                            channel_id: v["channel_id"].as_i64().unwrap_or(0),
+                            caller,
+                            video: v["video"].as_bool().unwrap_or(false),
+                        },
+                        subs,
+                    });
+                }
                 continue;
             }
             if let Some(chat_id) = secret_chat {
@@ -1968,6 +1993,10 @@ fn migrate(c: &Connection) -> Result<()> {
         // Audit log of administrative actions.
         c.execute_batch(admin::SCHEMA_V14)?;
     }
+    if v < 15 {
+        // Calls in direct messages.
+        c.execute_batch(calls::SCHEMA_V15)?;
+    }
     Ok(())
 }
 
@@ -2198,6 +2227,12 @@ pub struct PushSub {
 
 pub enum PushNote {
     Test,
+    /// Someone is calling.
+    Call {
+        channel_id: i64,
+        caller: String,
+        video: bool,
+    },
     /// A message in a secret chat: nothing about it is shown.
     Secret {
         chat_id: i64,

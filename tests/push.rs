@@ -441,6 +441,7 @@ fn deleted_or_unreadable_messages_are_not_sent() {
                 tebektalk::store::PushNote::Message { text, .. } => text,
                 tebektalk::store::PushNote::Test => "test".into(),
                 tebektalk::store::PushNote::Secret { .. } => "secret".into(),
+                tebektalk::store::PushNote::Call { .. } => "call".into(),
             })
             .collect()
     };

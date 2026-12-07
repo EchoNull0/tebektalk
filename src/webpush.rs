@@ -325,6 +325,24 @@ pub fn payload(push: &Push, note: &crate::store::PushNote) -> Vec<u8> {
         crate::store::PushNote::Test => {
             json!({"title": "Tebektalk", "body": "알림이 켜졌습니다.", "tag": "test"})
         }
+        crate::store::PushNote::Call {
+            channel_id,
+            caller,
+            video,
+        } => {
+            let what = if *video {
+                "영상 통화"
+            } else {
+                "음성 통화"
+            };
+            let body = if push.preview {
+                format!("{caller} 님의 {what}")
+            } else {
+                format!("{what}가 왔습니다.")
+            };
+            json!({"title": "Tebektalk", "body": body, "tag": format!("call{channel_id}"),
+                   "channel_id": channel_id})
+        }
         crate::store::PushNote::Secret { chat_id } => {
             json!({"title": "Tebektalk", "body": "새 비밀 메시지가 있습니다.",
                    "tag": format!("s{chat_id}"), "secret_chat": chat_id})

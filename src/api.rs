@@ -478,6 +478,45 @@ impl Api {
                     Err(e) => Err(Error::Db(e)),
                 }
             }
+            (["api", "calls"], "POST") => {
+                let Some(channel) = body["channel_id"].as_i64() else {
+                    return Response::error(400, "channel_id: a direct message");
+                };
+                let video = body["video"].as_bool().unwrap_or(false);
+                let r = self
+                    .store
+                    .start_call(&user, channel, video)
+                    .map(|v| (201, v));
+                if r.is_ok()
+                    && let Some(p) = self.push.get()
+                {
+                    p.wake.notify_one();
+                }
+                r
+            }
+            (["api", "calls", id, "join"], "POST") => {
+                self.store.join_call(&user, parse_id(id)).map(|v| (200, v))
+            }
+            (["api", "calls", id, "leave"], "POST") => {
+                self.store.leave_call(&user, parse_id(id)).map(|v| (200, v))
+            }
+            (["api", "calls", id, "decline"], "POST") => self
+                .store
+                .decline_call(&user, parse_id(id))
+                .map(|v| (200, v)),
+            (["api", "calls", id, "signal"], "POST") => {
+                let id = parse_id(id);
+                let to = body["to"].as_i64().unwrap_or(0);
+                if body["data"].to_string().len() > 16 * 1024 {
+                    return Response::error(413, "data: at most 16 KB");
+                }
+                self.store.may_call_signal(&user, id, to).map(|_| {
+                    let msg = json!({"type": "call_signal", "call_id": id, "from": user.id,
+                                     "data": body["data"]});
+                    let delivered = self.hub.send(to, &msg.to_string());
+                    (200, json!({"delivered": delivered}))
+                })
+            }
             (["api", "push", "test"], "POST") => {
                 let Some(p) = self.push.get() else {
                     return Response::error(404, "notifications are not enabled");
