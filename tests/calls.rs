@@ -49,10 +49,7 @@ fn a_one_to_one_call_rings_is_answered_and_ends() {
     assert!(s.events_since(outsider, since, 10).unwrap().is_empty());
     // Starting again joins the same call.
     assert_eq!(s.start_call(b, ch, false).unwrap()["id"], id);
-    let v = s.leave_call(b, id).unwrap();
-    assert_eq!(v["active"], json!([a.id]));
-    assert!(v["ended_at"].is_null());
-    s.join_call(b, id).unwrap();
+    assert_eq!(s.join_call(b, id).unwrap()["active"], json!([a.id, b.id]));
 
     // Signals: only from someone in the call, only to someone of the DM.
     s.may_call_signal(a, id, b.id).unwrap();
@@ -66,9 +63,12 @@ fn a_one_to_one_call_rings_is_answered_and_ends() {
     );
     assert_eq!(s.may_call_signal(a, id, a.id).unwrap_err(), Error::NotFound);
 
-    s.leave_call(a, id).unwrap();
-    let v = s.leave_call(b, id).unwrap();
-    assert!(v["ended_at"].is_i64(), "nobody left: ended");
+    let v = s.leave_call(a, id).unwrap();
+    assert!(
+        v["ended_at"].is_i64(),
+        "one to one: one hangs up, it is over"
+    );
+    assert_eq!(v["active"], json!([]));
     assert_eq!(
         s.join_call(a, id).unwrap_err(),
         Error::Conflict("the call has ended".into())

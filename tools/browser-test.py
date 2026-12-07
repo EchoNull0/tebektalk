@@ -127,7 +127,8 @@ try:
     with sync_playwright() as pw:
         # Local addresses instead of mDNS names, which a CI runner may not
         # resolve; the STUN server still adds its own candidate.
-        browser = pw.chromium.launch(args=["--disable-features=WebRtcHideLocalIpsWithMdns"])
+        browser = pw.chromium.launch(args=["--disable-features=WebRtcHideLocalIpsWithMdns",
+                                               "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream"])
         a = browser.new_context().new_page()
         b = browser.new_context().new_page()
         errors = []
@@ -456,6 +457,32 @@ try:
               and "연락처: kim@test.example.com" in body and "견적 부탁드립니다." in body
               and "예상 인원" not in body)
         site.shutdown()
+
+        # a video call in the direct message (fake camera and microphone)
+        dm_id = a.evaluate("[...S.channels.values()].find(c => c.kind === 'dm' && c.member && c.members.length === 2).id")
+        a.evaluate(f"openChannel({dm_id})")
+        expect(a.locator("#call-video")).to_be_visible(timeout=T)
+        a.click("#call-video")
+        expect(a.locator("#call")).to_be_visible(timeout=T)
+        expect(b.locator("#call-incoming")).to_be_visible(timeout=T)
+        check("the other side is rung", "Ana Kim" in b.locator("#call-incoming-text").inner_text())
+        b.click("#call-accept")
+        connected = "Call.state().peers.length === 1 && Call.state().peers[0] === 'connected'"
+        a.wait_for_function(connected, timeout=20000)
+        b.wait_for_function(connected, timeout=20000)
+        playing = "[...document.querySelectorAll('#call-tiles video')].some(v => v.videoWidth > 0)"
+        a.wait_for_function(playing, timeout=20000)
+        b.wait_for_function(playing, timeout=20000)
+        check("a video call connects both ways", True)
+        a.click("#call-hangup")
+        expect(b.locator("#call")).to_be_hidden(timeout=T)
+        check("hanging up ends the call for both", a.locator("#call").is_hidden())
+        # Declining: the caller's call ends.
+        a.click("#call-audio")
+        expect(b.locator("#call-incoming")).to_be_visible(timeout=T)
+        b.click("#call-decline")
+        expect(a.locator("#call")).to_be_hidden(timeout=T)
+        check("declining ends a one-to-one call", b.locator("#call-incoming").is_hidden())
 
         # secret chats: end-to-end encrypted between ana's and ben's browsers
         ready = "window.Secret && !document.querySelector('#new-secret').hidden"

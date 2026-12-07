@@ -172,6 +172,14 @@ e-mail, else by user name. Or give one a password:
   `PushSubscription.toJSON()`), `/api/push/unsubscribe` (`endpoint`),
   `/api/push/test`. Only the known push services' hosts are accepted as
   endpoints, so the server cannot be made to post elsewhere.
+- Calls: voice or video in a direct message (📞 📹 in its header), up to
+  four people. Sound and picture go browser to browser (WebRTC, encrypted
+  with DTLS-SRTP); the server passes the connection signals on without
+  storing them and keeps only who was in which call. The called person is
+  rung in the open chat and by a notification. Behind strict NATs a TURN
+  relay is needed (`--ice-servers`). API: `POST /api/calls`
+  (`channel_id`, `video`), `/api/calls/ID/join`, `/leave`, `/decline`,
+  `/signal`; `call_updated` events and `call_signal` frames.
 - Secret chats (one-to-one, end-to-end encrypted, like Telegram's secret
   chats): between two devices, with the Signal protocol's design (X3DH,
   then a Double Ratchet) on WebCrypto P-256 (`web/e2ee.js`). The server

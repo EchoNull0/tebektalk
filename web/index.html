@@ -10,6 +10,7 @@
 <script src="/app.js" defer></script>
 <script src="/secret.js" defer></script>
 <script src="/admin.js" defer></script>
+<script src="/call.js" defer></script>
 </head>
 <body>
 <main id="login" hidden>
@@ -58,6 +59,8 @@
   </nav>
   <section id="channel">
     <header><h1 id="channel-title"></h1><span id="channel-members"></span>
+      <button id="call-audio" type="button" class="link" hidden aria-label="Voice call">📞</button>
+      <button id="call-video" type="button" class="link" hidden aria-label="Video call">📹</button>
       <form id="search-form" role="search"><input id="search-input" type="search" placeholder="Search" aria-label="Search messages" maxlength="200"></form></header>
     <div id="scroller">
       <button id="older" type="button" class="link" hidden>Load older messages</button>
@@ -87,6 +90,21 @@
       <button type="submit">Send</button>
     </form>
     <p id="secret-ended" class="note" hidden>This secret chat has ended. <button id="secret-forget" type="button" class="link">Delete it from this device</button></p>
+  </section>
+  <div id="call-incoming" class="call-incoming" hidden role="alertdialog" aria-label="Incoming call">
+    <span id="call-incoming-text"></span>
+    <button id="call-accept" type="button">Accept</button>
+    <button id="call-decline" type="button">Decline</button>
+  </div>
+  <section id="call" class="call" hidden aria-label="Call">
+    <header><h2 id="call-title"></h2><span id="call-status" role="status"></span></header>
+    <div id="call-tiles" class="call-tiles"></div>
+    <video id="call-self" class="self" autoplay playsinline muted></video>
+    <footer>
+      <button id="call-mute" type="button">Mute</button>
+      <button id="call-camera" type="button">Camera off</button>
+      <button id="call-hangup" type="button" class="danger">Hang up</button>
+    </footer>
   </section>
   <aside id="admin" class="panel" hidden aria-label="Administration">
     <header><h2>Administration</h2><button id="admin-close" type="button" class="link" aria-label="Close administration">✕</button></header>

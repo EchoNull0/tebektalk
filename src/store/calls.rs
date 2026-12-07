@@ -73,7 +73,14 @@ fn maybe_end(c: &Connection, id: i64) -> Result<()> {
     )?;
     let declined = v["declined"].as_array().map_or(0, Vec::len) as i64;
     let alone_and_refused = active <= 1 && others > 0 && declined >= others;
-    if active == 0 || alone_and_refused {
+    // One to one: when either hangs up (or the other declined), it is over.
+    let left: i64 = c.query_row(
+        "SELECT count(*) FROM call_members WHERE call_id = ?1 AND (left_at IS NOT NULL OR declined = 1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    let pair_broken = others == 1 && active < 2 && left > 0;
+    if active == 0 || alone_and_refused || pair_broken {
         c.execute(
             "UPDATE calls SET ended_at = ?1 WHERE id = ?2",
             params![crate::util::now_ms(), id],

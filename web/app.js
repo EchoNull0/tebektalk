@@ -242,6 +242,7 @@ function connect() {
     if (ev.type === "resync") { start(); return; }
     if (ev.type === "signed_out") { showLogin(); return; }
     if (ev.type === "signal") { onSignal(ev); return; }
+    if (ev.type === "call_signal") { if (window.Call) window.Call.onSignal(ev); return; }
     if (ev.type !== "event") return;
     if (ev.seq <= S.seq) return; // already applied
     apply(ev);
@@ -305,6 +306,7 @@ function apply(ev) {
       if (window.Admin) window.Admin.refresh();
       break;
     }
+    case "call_updated": if (window.Call) window.Call.onUpdate(d); break;
     case "secret_chat_started":
     case "secret_chat_ended":
     case "secret_message":
@@ -385,6 +387,7 @@ function renderHeader() {
   $("channel-members").textContent = ch ? `${ch.members.length} member${ch.members.length === 1 ? "" : "s"}` : "";
   $("composer").hidden = !ch || !ch.member;
   $("join-bar").hidden = !ch || ch.member || ch.kind !== "public";
+  if (window.Call) window.Call.header(ch);
 }
 
 async function openChannel(id) {
