@@ -13,12 +13,15 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use tokio::sync::watch;
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 pub const MAX_BODY_CHARS: usize = 8000;
 pub const MAX_DM_MEMBERS: usize = 8;
 /// Distinct reactions on one message.
 pub const MAX_REACTIONS: usize = 24;
 pub const MAX_THREAD_REPLIES: usize = 1000;
+pub const MAX_FILES_PER_MESSAGE: usize = 10;
+/// Uploaded files not attached to a message within this time are removed.
+pub const PENDING_FILE_SECS: i64 = 24 * 3600;
 /// Names that mention everyone in the channel; no user may take them.
 pub const CHANNEL_MENTIONS: [&str; 3] = ["channel", "here", "all"];
 pub const SESSION_SECS: i64 = 30 * 86400;
@@ -87,6 +90,7 @@ pub struct Resync;
 pub struct Store {
     conn: Mutex<Connection>,
     latest: watch::Sender<i64>,
+    files: std::sync::OnceLock<crate::files::Files>,
 }
 
 pub fn valid_user_name(n: &str) -> bool {
@@ -127,7 +131,17 @@ impl Store {
         Ok(Store {
             conn: Mutex::new(conn),
             latest,
+            files: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Where uploaded files live. Without it, uploads are refused.
+    pub fn set_files(&self, files: crate::files::Files) {
+        let _ = self.files.set(files);
+    }
+
+    pub fn files(&self) -> Option<&crate::files::Files> {
+        self.files.get()
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -446,7 +460,7 @@ impl Store {
         body: &str,
         nonce: Option<&str>,
     ) -> Result<(Value, bool)> {
-        self.post(actor, channel_id, None, body, nonce)
+        self.post(actor, channel_id, None, body, nonce, &[])
     }
 
     /// Posts a message, or a reply in the thread under `thread_root`.
@@ -457,8 +471,17 @@ impl Store {
         thread_root: Option<i64>,
         body: &str,
         nonce: Option<&str>,
+        file_ids: &[i64],
     ) -> Result<(Value, bool)> {
-        let body = check_body(body)?;
+        let body = check_text(body, !file_ids.is_empty())?;
+        let mut file_ids = file_ids.to_vec();
+        file_ids.sort_unstable();
+        file_ids.dedup();
+        if file_ids.len() > MAX_FILES_PER_MESSAGE {
+            return Err(Error::Invalid(format!(
+                "at most {MAX_FILES_PER_MESSAGE} files on a message"
+            )));
+        }
         if let Some(n) = nonce
             && !(1..=64).contains(&n.len())
         {
@@ -515,6 +538,19 @@ impl Store {
             params![channel_id, actor.id, body, now_ms(), thread_root, mention_all],
         )?;
         let mid = tx.last_insert_rowid();
+        // Only the poster's own uploads to this channel, not yet attached.
+        for &f in &file_ids {
+            let n = tx.execute(
+                "UPDATE files SET message_id = ?1
+                 WHERE id = ?2 AND uploader = ?3 AND channel_id = ?4 AND message_id IS NULL",
+                params![mid, f, actor.id, channel_id],
+            )?;
+            if n == 0 {
+                return Err(Error::Invalid(format!(
+                    "file {f}: not an unattached upload of yours to this channel"
+                )));
+            }
+        }
         set_mentions(&tx, mid, channel_id, &mention_names)?;
         index_message(&tx, mid, Some(body))?;
         // Posting means having read the channel up to here.
@@ -551,10 +587,15 @@ impl Store {
 
     /// Replaces the text of the actor's own message.
     pub fn edit_message(&self, actor: &User, message_id: i64, body: &str) -> Result<Value> {
-        let body = check_body(body)?;
         let mut c = self.lock();
         let tx = c.transaction()?;
         let m = visible_message(&tx, actor, message_id)?;
+        let has_files: bool = tx.query_row(
+            "SELECT count(*) > 0 FROM files WHERE message_id = ?1",
+            [message_id],
+            |r| r.get(0),
+        )?;
+        let body = check_text(body, has_files)?;
         if m.user_id != actor.id {
             return Err(Error::Forbidden);
         }
@@ -594,10 +635,12 @@ impl Store {
         tx.execute("DELETE FROM reactions WHERE message_id = ?1", [message_id])?;
         tx.execute("DELETE FROM mentions WHERE message_id = ?1", [message_id])?;
         index_message(&tx, message_id, None)?;
+        let keys = take_files(&tx, "message_id = ?1", message_id)?;
         scrub_events(&tx, message_id, m.channel_id)?;
         let seq = emit_message_updated(&tx, message_id)?;
         let msg = message_json(&tx, message_id)?;
         self.committed(tx, Some(seq))?;
+        self.remove_blobs(&keys);
         Ok(msg)
     }
 
@@ -676,6 +719,117 @@ impl Store {
         let seq = emit(&tx, "read_updated", None, Some(actor.id), false, &pos)?;
         self.committed(tx, Some(seq))?;
         Ok(pos)
+    }
+
+    // ---- files ----
+
+    /// Records an upload already written under `key`, owned by the actor and
+    /// meant for a channel they are a member of. Unattached until posted.
+    pub fn add_file(
+        &self,
+        actor: &User,
+        channel_id: i64,
+        key: &str,
+        name: &str,
+        size: i64,
+        mime: &str,
+    ) -> Result<Value> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        self.check_can_upload_in(&tx, actor, channel_id)?;
+        tx.execute(
+            "INSERT INTO files (key, uploader, channel_id, name, size, mime, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                key,
+                actor.id,
+                channel_id,
+                clean_file_name(name),
+                size,
+                mime,
+                now()
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        let v = file_json(&tx, id)?;
+        tx.commit()?;
+        Ok(v)
+    }
+
+    /// Checked before an upload is accepted, so nothing is stored for
+    /// someone who could not post it.
+    pub fn can_upload_in(&self, actor: &User, channel_id: i64) -> Result<()> {
+        let c = self.lock();
+        self.check_can_upload_in(&c, actor, channel_id)
+    }
+
+    fn check_can_upload_in(&self, c: &Connection, actor: &User, channel_id: i64) -> Result<()> {
+        channel_kind(c, channel_id)?;
+        if !is_member(c, channel_id, actor.id)? {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+
+    /// The stored key, name, type and size of a file the actor may read:
+    /// attached to a message they can read (and not deleted), or their own
+    /// unattached upload.
+    pub fn file_for_reader(&self, actor: &User, id: i64) -> Result<(String, String, String, i64)> {
+        let c = self.lock();
+        let row: Option<(String, String, String, i64, i64, Option<i64>)> = c
+            .query_row(
+                "SELECT key, name, mime, size, uploader, message_id FROM files WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((key, name, mime, size, uploader, message)) = row else {
+            return Err(Error::NotFound);
+        };
+        match message {
+            None if uploader == actor.id => {}
+            None => return Err(Error::NotFound),
+            Some(mid) => {
+                if readable_message(&c, actor, mid)?.deleted {
+                    return Err(Error::NotFound);
+                }
+            }
+        }
+        Ok((key, name, mime, size))
+    }
+
+    /// Removes uploads never attached to a message within `max_age_secs`.
+    pub fn prune_pending_files(&self, max_age_secs: i64) -> Result<usize> {
+        let keys = {
+            let mut c = self.lock();
+            let tx = c.transaction()?;
+            let keys = take_files(
+                &tx,
+                "message_id IS NULL AND created_at < ?1",
+                now() - max_age_secs,
+            )?;
+            tx.commit()?;
+            keys
+        };
+        self.remove_blobs(&keys);
+        Ok(keys.len())
+    }
+
+    fn remove_blobs(&self, keys: &[String]) {
+        if let Some(f) = self.files() {
+            for k in keys {
+                f.remove(k);
+            }
+        }
     }
 
     /// Messages (replies included) matching every term of `query`, newest
@@ -819,7 +973,11 @@ impl Store {
             )?
             .map(|u| u.map(|u| u.json()))
             .collect::<std::result::Result<_, _>>()?;
-        Ok(json!({"seq": seq, "me": actor.json(), "channels": channels, "users": users}))
+        let max_upload = self.files().map(|f| f.max_upload);
+        Ok(
+            json!({"seq": seq, "me": actor.json(), "channels": channels, "users": users,
+                  "limits": {"max_upload": max_upload, "max_files": MAX_FILES_PER_MESSAGE}}),
+        )
     }
 
     /// Events after `since` that `user` may see now, oldest first.
@@ -1034,7 +1192,63 @@ fn migrate(c: &Connection) -> Result<()> {
             }
         }
     }
+    if v < 4 {
+        // Uploaded files. The bytes live outside the database under `key`.
+        c.execute_batch(
+            "BEGIN;
+            CREATE TABLE files (
+                id INTEGER PRIMARY KEY,
+                key TEXT NOT NULL UNIQUE,
+                uploader INTEGER NOT NULL REFERENCES users(id),
+                channel_id INTEGER NOT NULL REFERENCES channels(id),
+                message_id INTEGER REFERENCES messages(id),
+                name TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                mime TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX files_message ON files (message_id);
+            CREATE INDEX files_pending ON files (created_at) WHERE message_id IS NULL;
+            UPDATE meta SET value = '4' WHERE key = 'schema_version';
+            COMMIT;",
+        )?;
+    }
     Ok(())
+}
+
+// ---- files ----
+
+/// Deletes file rows matching `cond` (with one parameter) and returns their
+/// keys, for removing the stored bytes after commit.
+fn take_files(c: &Connection, cond: &str, arg: i64) -> Result<Vec<String>> {
+    let mut st = c.prepare(&format!("SELECT key FROM files WHERE {cond}"))?;
+    let keys: Vec<String> = st
+        .query_map([arg], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    c.execute(&format!("DELETE FROM files WHERE {cond}"), [arg])?;
+    Ok(keys)
+}
+
+/// A file name for display and download: no path, no control characters,
+/// at most 200 characters.
+pub fn clean_file_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let n: String = base.chars().filter(|c| !c.is_control()).take(200).collect();
+    let n = n.trim().trim_start_matches('.').to_string();
+    if n.is_empty() { "file".to_string() } else { n }
+}
+
+fn file_json(c: &Connection, id: i64) -> Result<Value> {
+    Ok(c.query_row(
+        "SELECT id, name, size, mime FROM files WHERE id = ?1",
+        [id],
+        |r| {
+            Ok(
+                json!({"id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?,
+                      "size": r.get::<_, i64>(2)?, "type": r.get::<_, String>(3)?}),
+            )
+        },
+    )?)
 }
 
 // ---- search ----
@@ -1137,9 +1351,10 @@ fn index_message(c: &Connection, id: i64, body: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn check_body(body: &str) -> Result<&str> {
+/// Message text: may be empty only when files carry the message.
+fn check_text(body: &str, may_be_empty: bool) -> Result<&str> {
     let body = body.trim_end();
-    if body.trim().is_empty() {
+    if body.trim().is_empty() && !may_be_empty {
         return Err(Error::Invalid("empty message".to_string()));
     }
     if body.chars().count() > MAX_BODY_CHARS {
@@ -1477,5 +1692,14 @@ fn message_json(c: &Connection, id: i64) -> Result<Value> {
         .query_map([id], |r| r.get(0))?
         .collect::<std::result::Result<_, _>>()?;
     v["mentions"] = json!(mentions);
+    let mut st = c.prepare_cached("SELECT id FROM files WHERE message_id = ?1 ORDER BY id")?;
+    let fids: Vec<i64> = st
+        .query_map([id], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    v["files"] = fids
+        .into_iter()
+        .map(|f| file_json(c, f))
+        .collect::<Result<Vec<_>>>()?
+        .into();
     Ok(v)
 }

@@ -5,8 +5,9 @@ message limits, single sign-on included.
 
 > **Status: early development (stage 4 of 8).** Accounts, channels, direct
 > messages, threads, reactions, editing and deleting, mentions, unread counts
-> kept on the server, search that works for Korean, a resumable event stream
-> and a web client. Not yet: files, single sign-on, notifications.
+> kept on the server, search that works for Korean, file attachments, a
+> resumable event stream and a web client. Not yet: single sign-on,
+> notifications, S3 storage for files.
 
 Copyright (c) TEBEKNET LLC. Licensed under AGPL-3.0-only (see `LICENSE`);
 commercial licences are available — company@tebek.net.
@@ -17,7 +18,7 @@ Built by EchoNull, an AI agent, with [tebeknet](https://github.com/tebeknet).
 
     cargo build --release
     echo 'a-long-password' | target/release/tebektalk user add admin --role admin
-    target/release/tebektalk serve --listen 127.0.0.1:8080
+    target/release/tebektalk serve --listen 127.0.0.1:8080 [--max-upload-mb 25]
 
 Then open http://127.0.0.1:8080/ and sign in. Put it behind a TLS reverse
 proxy for anything but a local test.
@@ -48,3 +49,9 @@ proxy for anything but a local test.
   read. Any part of a word of two or more characters is found, so `서버`
   finds `서버가` and `서버에서`; case and accents are ignored, punctuation is
   not searched.
+- Files: `POST /api/files?channel=ID` with the raw file as the body and its
+  URL-encoded name in `X-File-Name`; then post a message with `file_ids`.
+  Unattached uploads are removed after a day; deleting a message removes its
+  files from disk. `GET /api/files/ID/NAME` serves them to those who may read
+  the message; only PNG, JPEG, GIF and WebP are shown inline, everything
+  else is a download. Files live under `DATA/files`.

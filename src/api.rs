@@ -199,8 +199,15 @@ impl Api {
                         None => return Response::error(400, "thread_root: message id"),
                     },
                 };
+                let files: Vec<i64> = match &body["file_ids"] {
+                    Value::Null => Vec::new(),
+                    Value::Array(a) if a.iter().all(Value::is_i64) => {
+                        a.iter().filter_map(Value::as_i64).collect()
+                    }
+                    _ => return Response::error(400, "file_ids: list of file ids"),
+                };
                 self.store
-                    .post(&user, channel, root, text, nonce)
+                    .post(&user, channel, root, text, nonce, &files)
                     .map(|(msg, created)| (if created { 201 } else { 200 }, msg))
             }
             (["api", "messages", id, "edit"], "POST") => {

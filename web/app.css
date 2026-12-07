@@ -50,7 +50,14 @@ button.reaction.mine { border-color: #2d5fd3; background: #e8effc; }
 button.pick { border: 0; background: none; padding: 0 .15em; }
 form.edit { display: grid; gap: .3em; }
 form.edit textarea { width: 100%; }
-#composer, #thread-composer { display: flex; gap: .5em; padding: .6em 1em; border-top: 1px solid #e3e5e8; }
+#composer, #thread-composer { display: flex; flex-wrap: wrap; gap: .5em; padding: .6em 1em; border-top: 1px solid #e3e5e8; align-items: flex-start; }
+.chosen { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: .3em; }
+.chip { background: #eef0f3; border-radius: 10px; padding: 0 .5em; font-size: .9em; }
+label.attach { cursor: pointer; font-size: 1.2em; padding: .2em; }
+.files { display: flex; flex-wrap: wrap; gap: .5em; margin-top: .3em; }
+.files img { max-width: 320px; max-height: 240px; border-radius: 6px; border: 1px solid #e3e5e8; display: block; }
+.files a.file { border: 1px solid #e3e5e8; border-radius: 6px; padding: .3em .6em; text-decoration: none; color: inherit; }
+.files .size { color: #8a909b; font-size: .85em; }
 #composer textarea, #thread-composer textarea { flex: 1; resize: vertical; }
 #app.thread-open { grid-template-columns: 16em 1fr 24em; }
 #search-form { margin-left: auto; }

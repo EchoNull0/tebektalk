@@ -7,7 +7,7 @@ Needs playwright with chromium installed. Two people (two browser contexts)
 use the client at once; the server is restarted in the middle to check that
 the client reconnects and catches up.
 """
-import json, os, shutil, subprocess, sys, time, urllib.request
+import base64, json, os, shutil, subprocess, sys, time, urllib.request
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -170,6 +170,9 @@ try:
         bodies = b2.locator("#messages .body").all_inner_texts()
         check("history is in order without gaps", bodies.index("bulk 00") < bodies.index("bulk 59")
               and len([x for x in bodies if x.startswith("bulk")]) == 60)
+        # b2 is ben too: left open on general it would mark later messages
+        # read for ben everywhere (as it should), which the next steps check.
+        b2.context.close()
 
         # mention: ben is elsewhere (the DM), so general gets a mention badge
         a.locator("#channels a", has_text="# general").click()
@@ -272,6 +275,29 @@ try:
         expect(a.locator("#search-status")).to_have_text("search: use a word of at least two characters", timeout=T)
         check("empty and too-short searches say so", True)
         a.click("#search-close")
+
+        # files: an image shown inline, another file as a download link
+        png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+        a.set_input_files("#composer input[type=file]", files=[
+            {"name": "점.png", "mimeType": "image/png", "buffer": png},
+            {"name": "회의록 1.txt", "mimeType": "text/plain", "buffer": "회의록 내용".encode()},
+        ])
+        expect(a.locator("#composer .chip")).to_have_count(2, timeout=T)
+        a.fill("#compose", "첨부합니다")
+        a.press("#compose", "Enter")
+        msg = b.locator("#messages li", has=b.locator(".body", has_text="첨부합니다"))
+        img = msg.locator(".files img")
+        expect(img).to_be_visible(timeout=T)
+        b.wait_for_function("img => img.complete && img.naturalWidth === 1", arg=img.element_handle(), timeout=T)
+        check("an attached image shows up for the other person", True)
+        link = msg.locator(".files a.file")
+        expect(link).to_contain_text("회의록 1.txt", timeout=T)
+        with b.expect_download(timeout=T) as dl:
+            link.click()
+        path = dl.value.path()
+        check("the other file downloads with its name and bytes",
+              dl.value.suggested_filename == "회의록 1.txt" and open(path, "rb").read() == "회의록 내용".encode())
+        expect(a.locator("#composer .chip")).to_have_count(0, timeout=T)
 
         # sign out ends the session for the stream too
         b.click("#logout")

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tebektalk::store::{Role, Store};
 
 const USAGE: &str = "usage:
-  tebektalk serve [--data DIR] [--listen ADDR]
+  tebektalk serve [--data DIR] [--listen ADDR] [--max-upload-mb N]
   tebektalk user add NAME [--role admin|member|guest] [--display-name TEXT] [--data DIR]
       (reads the password from standard input)";
 
@@ -26,6 +26,20 @@ fn open_store(args: &[String]) -> Arc<Store> {
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| die(&format!("{}: {e}", dir.display())));
     let store = Store::open(&dir.join("tebektalk.db"))
         .unwrap_or_else(|e| die(&format!("cannot open database: {e:?}")));
+    let max = match opt(args, "--max-upload-mb") {
+        Some(v) => {
+            v.parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .unwrap_or_else(|| die("--max-upload-mb: a positive number"))
+                * 1024
+                * 1024
+        }
+        None => tebektalk::files::DEFAULT_MAX_UPLOAD,
+    };
+    let files = tebektalk::files::Files::new(&dir.join("files"), max)
+        .unwrap_or_else(|e| die(&format!("{}: {e}", dir.join("files").display())));
+    store.set_files(files);
     Arc::new(store)
 }
 

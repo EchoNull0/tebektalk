@@ -9,7 +9,8 @@
 use crate::api::{Api, Request, Response, query_param, same_origin, session_token};
 use crate::store::{Store, User};
 use futures_util::{SinkExt, StreamExt};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, Limited, StreamBody};
 use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -68,7 +69,11 @@ pub async fn serve(listener: TcpListener, app: Arc<App>) {
     }
 }
 
-type HyperResponse = hyper::Response<Full<Bytes>>;
+type HyperResponse = hyper::Response<BoxBody<Bytes, std::io::Error>>;
+
+fn full(b: impl Into<Bytes>) -> BoxBody<Bytes, std::io::Error> {
+    Full::new(b.into()).map_err(|never| match never {}).boxed()
+}
 
 fn header(req: &hyper::Request<Incoming>, n: &str) -> Option<String> {
     req.headers()
@@ -102,6 +107,12 @@ async fn respond(
     {
         return Ok(build(r));
     }
+    if request_base.path == "/api/files" && request_base.method == "POST" {
+        return Ok(upload(app, req, request_base).await);
+    }
+    if request_base.path.starts_with("/api/files/") && request_base.method == "GET" {
+        return Ok(download(app, request_base).await);
+    }
     let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {
         Ok(b) => b.to_bytes(),
         Err(_) => return Ok(build(Response::error(413, "request body too large"))),
@@ -125,8 +136,150 @@ fn build(r: Response) -> HyperResponse {
     for (k, v) in &r.headers {
         b = b.header(k, v);
     }
-    b.body(Full::new(Bytes::from(r.body)))
-        .unwrap_or_else(|_| hyper::Response::new(Full::new(Bytes::from("internal error"))))
+    b.body(full(r.body))
+        .unwrap_or_else(|_| hyper::Response::new(full("internal error")))
+}
+
+async fn user_of(app: &Arc<App>, req: &Request) -> Option<User> {
+    let token = session_token(req.authorization.as_deref(), req.cookie.as_deref())?;
+    let store = app.store().clone();
+    match tokio::task::spawn_blocking(move || store.session_user(&token)).await {
+        Ok(Ok(Some(u))) => Some(u),
+        _ => None,
+    }
+}
+
+/// `POST /api/files?channel=ID` with the raw file as the body and its name,
+/// URL-encoded, in `X-File-Name`. The custom header cannot be sent cross-site
+/// without a CORS preflight, which this server never grants.
+async fn upload(app: Arc<App>, req: hyper::Request<Incoming>, r: Request) -> HyperResponse {
+    let err = |status, msg: &str| build(Response::error(status, msg));
+    if !same_origin(r.origin.as_deref(), r.host.as_deref()) {
+        return err(403, "cross-origin request refused");
+    }
+    let Some(name) = header(&req, "x-file-name") else {
+        return err(400, "X-File-Name header required");
+    };
+    let name = crate::api::url_decode(&name);
+    let Some(user) = user_of(&app, &r).await else {
+        return err(401, "sign in first");
+    };
+    let Some(files) = app.store().files() else {
+        return err(503, "file uploads are not configured");
+    };
+    let max = files.max_upload;
+    let declared = header(&req, "content-length").and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > max) {
+        return err(413, &format!("file larger than {} MB", max / (1024 * 1024)));
+    }
+    let Some(channel) = query_param(&r.query, "channel").and_then(|c| c.parse::<i64>().ok()) else {
+        return err(400, "channel: a channel id");
+    };
+    let (store, u) = (app.store().clone(), user.clone());
+    match tokio::task::spawn_blocking(move || {
+        // Old unattached uploads go first, so they cannot pile up.
+        let _ = store.prune_pending_files(crate::store::PENDING_FILE_SECS);
+        store.can_upload_in(&u, channel)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(crate::store::Error::NotFound)) => return err(404, "not found"),
+        _ => return err(500, "internal error"),
+    }
+    let mime = crate::files::clean_mime(r.content_type.as_deref());
+    let (key, size) = match files.receive(req.into_body()).await {
+        Ok(x) => x,
+        Err(crate::files::UploadError::TooLarge) => {
+            return err(413, &format!("file larger than {} MB", max / (1024 * 1024)));
+        }
+        Err(crate::files::UploadError::Empty) => return err(400, "empty file"),
+        Err(crate::files::UploadError::Io(e)) => {
+            eprintln!("upload failed: {e}");
+            return err(500, "could not store the file");
+        }
+    };
+    let store = app.store().clone();
+    let k = key.clone();
+    let added = tokio::task::spawn_blocking(move || {
+        store.add_file(&user, channel, &k, &name, size as i64, &mime)
+    })
+    .await;
+    match added {
+        Ok(Ok(v)) => build(Response::json(201, &v)),
+        other => {
+            files.remove(&key);
+            match other {
+                Ok(Err(crate::store::Error::NotFound)) => err(404, "not found"),
+                _ => err(500, "internal error"),
+            }
+        }
+    }
+}
+
+/// `GET /api/files/ID[/NAME]`: the bytes, for those who may read the message.
+async fn download(app: Arc<App>, r: Request) -> HyperResponse {
+    let err = |status, msg: &str| build(Response::error(status, msg));
+    let Some(user) = user_of(&app, &r).await else {
+        return err(401, "sign in first");
+    };
+    let Some(files) = app.store().files() else {
+        return err(404, "not found");
+    };
+    let id = r
+        .path
+        .trim_start_matches("/api/files/")
+        .split('/')
+        .next()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let store = app.store().clone();
+    let found = tokio::task::spawn_blocking(move || store.file_for_reader(&user, id)).await;
+    let Ok(Ok((key, name, mime, size))) = found else {
+        return err(404, "not found");
+    };
+    let Some(path) = files.path(&key) else {
+        return err(404, "not found");
+    };
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("file {id} missing on disk: {e}");
+            return err(404, "not found");
+        }
+    };
+    let inline = crate::files::inline_type(&mime);
+    let ctype = if inline {
+        mime.as_str()
+    } else {
+        "application/octet-stream"
+    };
+    let stream = futures_util::stream::unfold(file, |mut f| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 64 * 1024];
+        match f.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok(hyper::body::Frame::data(Bytes::from(buf))), f))
+            }
+            Err(e) => Some((Err(e), f)),
+        }
+    });
+    hyper::Response::builder()
+        .status(200)
+        .header("content-type", ctype)
+        .header("content-length", size.to_string())
+        .header(
+            "content-disposition",
+            crate::files::disposition(inline, &name),
+        )
+        .header("x-content-type-options", "nosniff")
+        .header("content-security-policy", "default-src 'none'; sandbox")
+        .header("cross-origin-resource-policy", "same-origin")
+        .header("cache-control", "private, max-age=3600")
+        .body(BodyExt::boxed(StreamBody::new(stream)))
+        .unwrap_or_else(|_| build(Response::error(500, "internal error")))
 }
 
 async fn websocket(app: Arc<App>, mut req: hyper::Request<Incoming>) -> HyperResponse {
@@ -184,7 +337,7 @@ async fn websocket(app: Arc<App>, mut req: hyper::Request<Incoming>) -> HyperRes
         .header("upgrade", "websocket")
         .header("connection", "Upgrade")
         .header("sec-websocket-accept", derive_accept_key(key.as_bytes()))
-        .body(Full::new(Bytes::new()))
+        .body(full(Bytes::new()))
         .unwrap()
 }
 

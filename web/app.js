@@ -73,6 +73,7 @@ async function start() {
     return;
   }
   S.me = st.me;
+  S.limits = st.limits || {};
   S.seq = st.seq;
   S.users = new Map(st.users.map((u) => [u.id, u]));
   S.channels = new Map(st.channels.map((c) => [c.id, c]));
@@ -456,6 +457,17 @@ function messageItem(m, extraClass, inThread) {
     if (mentionsMe(m)) li.classList.add("mentions-me");
   }
   if (m.id == null) return li; // not sent yet
+  if (!m.deleted && m.files && m.files.length) {
+    li.append(el("div", { class: "files" }, ...m.files.map((f) => {
+      const url = `/api/files/${f.id}/${encodeURIComponent(f.name)}`;
+      if (["image/png", "image/jpeg", "image/gif", "image/webp"].includes(f.type)) {
+        return el("a", { href: url, target: "_blank", rel: "noopener", class: "image" },
+          el("img", { src: url, alt: f.name, loading: "lazy" }));
+      }
+      return el("a", { href: url, class: "file", download: f.name }, `📄 ${f.name} `,
+        el("span", { class: "size", text: fmtSize(f.size) }));
+    })));
+  }
   if (m.reactions && m.reactions.length) {
     li.append(el("div", { class: "reactions" }, ...m.reactions.map((r) => {
       const mine = r.users.includes(S.me.id);
@@ -550,34 +562,86 @@ function newNonce() {
   return [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
 }
 
-async function send(channelId, root, body, nonce, li) {
+async function uploadFile(channelId, file) {
+  const r = await fetch(`/api/files?channel=${channelId}`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": file.type || "application/octet-stream", "x-file-name": encodeURIComponent(file.name) },
+    body: file,
+  });
+  let data = {};
+  try { data = await r.json(); } catch (_) { /* empty */ }
+  if (!r.ok) throw new Error(`${file.name}: ${data.error || r.statusText}`);
+  return data.id;
+}
+
+// `files` are { file, id } pairs; ids are filled in as uploads finish, so a
+// retry does not upload the same file again.
+async function send(channelId, root, body, nonce, li, files) {
   li.className = "pending";
   try {
-    const m = await api("POST", "/api/messages", { channel_id: channelId, thread_root: root, body, nonce });
+    for (const f of files) {
+      if (f.id == null) f.id = await uploadFile(channelId, f.file);
+    }
+    const m = await api("POST", "/api/messages", {
+      channel_id: channelId, thread_root: root, body, nonce, file_ids: files.map((f) => f.id),
+    });
     li.remove();
     if (root) addReply(m); else addMessages(channelId, [m]);
   } catch (e) {
     li.className = "failed";
     const retry = el("button", { type: "button", class: "link", text: "Retry" });
     const note = el("span", { class: "error", text: `Not sent: ${e.message} ` });
-    retry.addEventListener("click", () => { note.remove(); retry.remove(); send(channelId, root, body, nonce, li); });
+    retry.addEventListener("click", () => { note.remove(); retry.remove(); send(channelId, root, body, nonce, li, files); });
     li.querySelector(".body").after(note, retry);
   }
 }
 
+function fmtSize(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
 function compose(form, input, list, scroller, target) {
+  const picker = form.querySelector("input[type=file]");
+  const chips = form.querySelector(".chosen");
+  let chosen = [];
+  const showChosen = () => {
+    chips.replaceChildren(...chosen.map((f, i) => el("span", { class: "chip" },
+      `${f.name} (${fmtSize(f.size)}) `,
+      button("✕", "link", () => { chosen.splice(i, 1); showChosen(); }, `Remove ${f.name}`))));
+    chips.hidden = chosen.length === 0;
+  };
+  picker.addEventListener("change", () => {
+    // Checked here: a server refusing a too-large upload part-way shows up
+    // in the browser only as a broken connection.
+    const max = S.limits.max_upload;
+    const tooBig = [...picker.files].filter((f) => max != null && f.size > max);
+    if (max == null) alert("File uploads are not available on this server.");
+    else if (tooBig.length) alert(`Too large (limit ${fmtSize(max)}): ${tooBig.map((f) => f.name).join(", ")}`);
+    const ok = [...picker.files].filter((f) => max != null && f.size <= max);
+    chosen = chosen.concat(ok).slice(0, S.limits.max_files || 10);
+    picker.value = "";
+    showChosen();
+    input.focus();
+  });
   form.addEventListener("submit", (ev) => {
     ev.preventDefault();
     const body = input.value;
     const t = target();
-    if (!body.trim() || !t) return;
+    if ((!body.trim() && !chosen.length) || !t) return;
+    const files = chosen.map((file) => ({ file, id: null }));
     input.value = "";
-    const li = messageItem({ user_id: S.me.id, created_at: Date.now(), body }, "pending");
+    chosen = [];
+    showChosen();
+    const shown = body.trim() ? body : files.map((f) => f.file.name).join(", ");
+    const li = messageItem({ user_id: S.me.id, created_at: Date.now(), body: shown }, "pending");
     list.append(li);
     scroller.scrollTop = scroller.scrollHeight;
     // The same nonce is reused on retry, so a send that reached the server
     // before the connection dropped is not posted twice.
-    send(t.channel, t.root, body, newNonce(), li);
+    send(t.channel, t.root, body, newNonce(), li, files);
   });
   input.addEventListener("keydown", (ev) => {
     if (isSendKey(ev)) { ev.preventDefault(); form.requestSubmit(); }

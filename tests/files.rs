@@ -1,0 +1,481 @@
+//! File uploads end to end: who may upload and download, limits, and that
+//! removed files leave the disk.
+
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tebektalk::files::Files;
+use tebektalk::store::{Role, Store};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+struct Server {
+    addr: String,
+    store: Arc<Store>,
+    dir: PathBuf,
+}
+
+async fn start(tag: &str, with_files: bool) -> Server {
+    let dir = std::env::temp_dir().join(format!("tebektalk-files-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    if with_files {
+        store.set_files(Files::new(&dir, 1024 * 1024).unwrap());
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(tebektalk::server::serve(
+        listener,
+        tebektalk::server::App::new(store.clone()),
+    ));
+    Server { addr, store, dir }
+}
+
+struct Reply {
+    status: u16,
+    head: String,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+    fn header(&self, name: &str) -> Option<String> {
+        self.head.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+        })
+    }
+}
+
+async fn raw(addr: &str, head: &str, body: &[u8]) -> Reply {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(head.as_bytes()).await.unwrap();
+    // The server may answer early (e.g. too large) and close.
+    let _ = s.write_all(body).await;
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out).await;
+    let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&out[..split]).to_string();
+    let mut body = out[split + 4..].to_vec();
+    if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        body = dechunk(&body);
+    }
+    Reply {
+        status: head[9..12].parse().unwrap(),
+        head,
+        body,
+    }
+}
+
+fn dechunk(mut b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let eol = b.windows(2).position(|w| w == b"\r\n").unwrap();
+        let n = usize::from_str_radix(std::str::from_utf8(&b[..eol]).unwrap().trim(), 16).unwrap();
+        if n == 0 {
+            return out;
+        }
+        out.extend_from_slice(&b[eol + 2..eol + 2 + n]);
+        b = &b[eol + 2 + n + 2..];
+    }
+}
+
+async fn upload(
+    addr: &str,
+    token: &str,
+    channel: i64,
+    name: &str,
+    ctype: &str,
+    data: &[u8],
+) -> Reply {
+    let head = format!(
+        "POST /api/files?channel={channel} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
+         Authorization: Bearer {token}\r\nContent-Type: {ctype}\r\nX-File-Name: {}\r\n\
+         Content-Length: {}\r\n\r\n",
+        tebektalk_encode(name),
+        data.len()
+    );
+    raw(addr, &head, data).await
+}
+
+fn tebektalk_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b".-_".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+async fn get(addr: &str, token: &str, path: &str) -> Reply {
+    let head = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n\r\n"
+    );
+    raw(addr, &head, b"").await
+}
+
+async fn post_json(addr: &str, token: &str, path: &str, body: &Value) -> Reply {
+    let b = body.to_string();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        b.len()
+    );
+    raw(addr, &head, b.as_bytes()).await
+}
+
+async fn login(addr: &str, store: &Store, name: &str, role: Role) -> (String, i64) {
+    let hash = tebektalk::auth::hash_password("password-123").unwrap();
+    store.create_user(name, "", &hash, role).unwrap();
+    let r = post_json(
+        addr,
+        "",
+        "/api/login",
+        &json!({"name": name, "password": "password-123"}),
+    )
+    .await;
+    let v = r.json();
+    (
+        v["token"].as_str().unwrap().to_string(),
+        v["user"]["id"].as_i64().unwrap(),
+    )
+}
+
+fn stored_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for d in std::fs::read_dir(dir).unwrap().flatten() {
+        if d.path().is_dir() {
+            for f in std::fs::read_dir(d.path()).unwrap().flatten() {
+                out.push(f.path());
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn upload_attach_download_and_delete() {
+    let s = start("main", true).await;
+    let (ta, _) = login(&s.addr, &s.store, "ana", Role::Member).await;
+    let (tb, bid) = login(&s.addr, &s.store, "ben", Role::Member).await;
+    let (tc, _) = login(&s.addr, &s.store, "cat", Role::Member).await;
+    let ch = post_json(
+        &s.addr,
+        &ta,
+        "/api/channels",
+        &json!({"name": "team", "private": true}),
+    )
+    .await
+    .json()["id"]
+        .as_i64()
+        .unwrap();
+    post_json(
+        &s.addr,
+        &ta,
+        &format!("/api/channels/{ch}/members"),
+        &json!({"user_id": bid}),
+    )
+    .await;
+
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let r = upload(
+        &s.addr,
+        &ta,
+        ch,
+        "보고서 최종.bin",
+        "application/x-thing",
+        &data,
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+    let f = r.json();
+    let fid = f["id"].as_i64().unwrap();
+    assert_eq!(f["name"], "보고서 최종.bin");
+    assert_eq!(f["size"], 300_000);
+
+    // Before it is posted, only the uploader can fetch it.
+    assert_eq!(
+        get(&s.addr, &ta, &format!("/api/files/{fid}")).await.status,
+        200
+    );
+    assert_eq!(
+        get(&s.addr, &tb, &format!("/api/files/{fid}")).await.status,
+        404
+    );
+    // Someone else cannot attach it.
+    let r = post_json(
+        &s.addr,
+        &tb,
+        "/api/messages",
+        &json!({"channel_id": ch, "body": "mine", "file_ids": [fid]}),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+
+    let r = post_json(
+        &s.addr,
+        &ta,
+        "/api/messages",
+        &json!({"channel_id": ch, "body": "", "file_ids": [fid]}),
+    )
+    .await;
+    assert_eq!(r.status, 201, "a message may be only files");
+    let m = r.json();
+    assert_eq!(m["files"][0]["id"], fid);
+    let mid = m["id"].as_i64().unwrap();
+    // Not twice.
+    let r = post_json(
+        &s.addr,
+        &ta,
+        "/api/messages",
+        &json!({"channel_id": ch, "body": "again", "file_ids": [fid]}),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    // Text is still required without files.
+    let r = post_json(
+        &s.addr,
+        &ta,
+        "/api/messages",
+        &json!({"channel_id": ch, "body": " "}),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+
+    let r = get(&s.addr, &tb, &format!("/api/files/{fid}/whatever-name")).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, data, "same bytes back");
+    assert_eq!(
+        r.header("content-type").as_deref(),
+        Some("application/octet-stream")
+    );
+    assert!(
+        r.header("content-disposition")
+            .unwrap()
+            .starts_with("attachment;")
+    );
+    assert_eq!(
+        r.header("x-content-type-options").as_deref(),
+        Some("nosniff")
+    );
+    assert!(
+        r.header("content-security-policy")
+            .unwrap()
+            .contains("sandbox")
+    );
+    // Outsider: not found, as for the channel itself.
+    assert_eq!(
+        get(&s.addr, &tc, &format!("/api/files/{fid}")).await.status,
+        404
+    );
+    assert_eq!(
+        upload(&s.addr, &tc, ch, "x.txt", "text/plain", b"hi")
+            .await
+            .status,
+        404
+    );
+    // Leaving ends access.
+    post_json(
+        &s.addr,
+        &tb,
+        &format!("/api/channels/{ch}/leave"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        get(&s.addr, &tb, &format!("/api/files/{fid}")).await.status,
+        404
+    );
+
+    // Deleting the message removes the bytes from disk.
+    assert_eq!(stored_files(&s.dir).len(), 1);
+    let r = post_json(
+        &s.addr,
+        &ta,
+        &format!("/api/messages/{mid}/delete"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["files"], json!([]));
+    assert_eq!(
+        get(&s.addr, &ta, &format!("/api/files/{fid}")).await.status,
+        404
+    );
+    assert!(stored_files(&s.dir).is_empty());
+}
+
+#[tokio::test]
+async fn only_plain_images_are_shown_inline() {
+    let s = start("types", true).await;
+    let (ta, _) = login(&s.addr, &s.store, "ana", Role::Member).await;
+    let ch = post_json(&s.addr, &ta, "/api/channels", &json!({"name": "team"}))
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    for (name, ctype, inline) in [
+        ("a.png", "image/png", true),
+        ("a.jpg", "image/jpeg", true),
+        ("a.svg", "image/svg+xml", false),
+        ("a.html", "text/html", false),
+        ("a.png", "text/html; charset=utf-8", false),
+    ] {
+        let f = upload(&s.addr, &ta, ch, name, ctype, b"<svg onload=alert(1)>")
+            .await
+            .json();
+        let r = get(&s.addr, &ta, &format!("/api/files/{}", f["id"])).await;
+        let disp = r.header("content-disposition").unwrap();
+        assert_eq!(disp.starts_with("inline"), inline, "{name} {ctype}: {disp}");
+        let ct = r.header("content-type").unwrap();
+        if !inline {
+            assert_eq!(ct, "application/octet-stream", "{name} {ctype}");
+        }
+    }
+    // A name cannot carry a path or break the header.
+    let f = upload(&s.addr, &ta, ch, "../../etc/pass\r\nwd", "text/plain", b"x")
+        .await
+        .json();
+    assert_eq!(f["name"], "passwd");
+}
+
+#[tokio::test]
+async fn limits_and_refusals() {
+    let s = start("limits", true).await;
+    let (ta, _) = login(&s.addr, &s.store, "ana", Role::Member).await;
+    let ch = post_json(&s.addr, &ta, "/api/channels", &json!({"name": "team"}))
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    let big = vec![b'x'; 1024 * 1024 + 1];
+    assert_eq!(
+        upload(&s.addr, &ta, ch, "big", "text/plain", &big)
+            .await
+            .status,
+        413
+    );
+    // Without a declared length (chunked), the limit holds while streaming.
+    let mut body = Vec::new();
+    for _ in 0..20 {
+        body.extend_from_slice(format!("{:x}\r\n", 64 * 1024).as_bytes());
+        body.extend_from_slice(&vec![b'y'; 64 * 1024]);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(b"0\r\n\r\n");
+    let head = format!(
+        "POST /api/files?channel={ch} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAuthorization: Bearer {ta}\r\n\
+         X-File-Name: big\r\nTransfer-Encoding: chunked\r\n\r\n",
+        s.addr
+    );
+    assert_eq!(raw(&s.addr, &head, &body).await.status, 413);
+    assert_eq!(
+        upload(&s.addr, &ta, ch, "empty", "text/plain", b"")
+            .await
+            .status,
+        400
+    );
+    assert!(stored_files(&s.dir).is_empty(), "nothing left behind");
+    assert_eq!(std::fs::read_dir(s.dir.join("tmp")).unwrap().count(), 0);
+
+    // Cross-site, or without the custom header (a plain HTML form): refused.
+    let head = format!(
+        "POST /api/files?channel={ch} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAuthorization: Bearer {ta}\r\n\
+         Origin: https://evil.example\r\nX-File-Name: x\r\nContent-Length: 1\r\n\r\n",
+        s.addr
+    );
+    assert_eq!(raw(&s.addr, &head, b"x").await.status, 403);
+    let head = format!(
+        "POST /api/files?channel={ch} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAuthorization: Bearer {ta}\r\n\
+         Content-Length: 1\r\n\r\n",
+        s.addr
+    );
+    assert_eq!(raw(&s.addr, &head, b"x").await.status, 400);
+    assert_eq!(
+        upload(&s.addr, "nope", ch, "x", "text/plain", b"x")
+            .await
+            .status,
+        401
+    );
+    assert_eq!(
+        upload(&s.addr, &ta, 999, "x", "text/plain", b"x")
+            .await
+            .status,
+        404
+    );
+    // More than ten files on one message.
+    let mut ids = Vec::new();
+    for i in 0..11 {
+        ids.push(
+            upload(&s.addr, &ta, ch, &format!("f{i}"), "text/plain", b"x")
+                .await
+                .json()["id"]
+                .clone(),
+        );
+    }
+    let r = post_json(
+        &s.addr,
+        &ta,
+        "/api/messages",
+        &json!({"channel_id": ch, "body": "many", "file_ids": ids}),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    // A file uploaded for one channel cannot be posted in another.
+    let other = post_json(&s.addr, &ta, "/api/channels", &json!({"name": "other"}))
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    let r = post_json(
+        &s.addr,
+        &ta,
+        "/api/messages",
+        &json!({"channel_id": other, "body": "x", "file_ids": [ids[0]]}),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    // Unattached uploads are pruned; attached ones stay.
+    let r = post_json(
+        &s.addr,
+        &ta,
+        "/api/messages",
+        &json!({"channel_id": ch, "body": "one", "file_ids": [ids[0]]}),
+    )
+    .await;
+    assert_eq!(r.status, 201);
+    assert_eq!(stored_files(&s.dir).len(), 11);
+    assert_eq!(s.store.prune_pending_files(-1).unwrap(), 10);
+    assert_eq!(stored_files(&s.dir).len(), 1);
+    assert_eq!(
+        get(&s.addr, &ta, &format!("/api/files/{}", ids[0]))
+            .await
+            .status,
+        200
+    );
+}
+
+#[tokio::test]
+async fn without_storage_uploads_are_refused() {
+    let s = start("none", false).await;
+    let (ta, _) = login(&s.addr, &s.store, "ana", Role::Member).await;
+    let ch = post_json(&s.addr, &ta, "/api/channels", &json!({"name": "team"}))
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        upload(&s.addr, &ta, ch, "x", "text/plain", b"x")
+            .await
+            .status,
+        503
+    );
+}
