@@ -520,7 +520,10 @@ try:
         browser.close()
 except Exception as e:
     import traceback
-    annotate(f"after {len(results)} checks (last ok: {sum(results)}): " + traceback.format_exc()[-3000:])
+    line = [f for f in traceback.extract_tb(e.__traceback__) if f.filename.endswith("browser-test.py")]
+    where = f"line {line[-1].lineno}: {line[-1].line}" if line else "?"
+    head = "\n".join(str(e).splitlines()[:8])
+    annotate(f"after {len(results)} checks ({sum(results)} ok), {where}\n{type(e).__name__}: {head}")
     if "errors" in globals() and errors:
         annotate("page errors: " + " | ".join(errors[-10:]))
     raise

@@ -208,8 +208,14 @@
   async function send(text) {
     const chat = X.chats.get(X.current);
     if (!chat || chat.ended || !text.trim()) return;
+    // The starter's first, invisible message may still be on its way.
+    for (let i = 0; i < 20 && !(await get(k("session", chat.id))); i++) {
+      await pull().catch(() => {});
+      if (!(await get(k("session", chat.id)))) await new Promise((r) => setTimeout(r, 250));
+    }
     if (!(await get(k("session", chat.id)))) {
-      note("Waiting for the other device to open the chat; try again in a moment.");
+      note("The other device has not opened this chat yet; try again in a moment.");
+      $("secret-compose").value = text;
       return;
     }
     const entry = { id: "out" + Date.now() + Math.random(), dir: "out", text, at: Date.now(), pending: true };
