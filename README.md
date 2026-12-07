@@ -48,6 +48,17 @@ the release's `SHA256SUMS`. Releases are reproducible and carry a signed
 build provenance: `gh attestation verify FILE --repo EchoNull0/tebektalk`.
 What is protected against what: `SECURITY.md`.
 
+## Backups
+
+    tebektalk backup /backups/tebektalk-2026-12-07     # while the server runs
+    tebektalk restore /backups/tebektalk-2026-12-07    # server stopped
+
+A backup is a consistent copy of the database (taken without stopping
+anything) and the uploaded files. Restoring keeps the current data aside
+(`DATA.before-restore-…`), and makes every open client reload, since its
+view may be newer than the backup. Secret chats live in the browsers;
+a backup holds only their undelivered ciphertext.
+
 ## Moving from Slack or Mattermost
 
 Stop the server, then:

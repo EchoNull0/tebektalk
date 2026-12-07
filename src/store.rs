@@ -36,6 +36,9 @@ pub const PENDING_FILE_SECS: i64 = 24 * 3600;
 /// Names that mention everyone in the channel; no user may take them.
 pub const CHANNEL_MENTIONS: [&str; 3] = ["channel", "here", "all"];
 pub const SESSION_SECS: i64 = 30 * 86400;
+/// How far event numbers jump after a restore: beyond any number a client
+/// could have seen before.
+pub const RESTORE_GAP: i64 = 1_000_000_000;
 const WORKSPACE: i64 = 1;
 
 #[derive(Debug, PartialEq)]
@@ -1621,6 +1624,53 @@ impl Store {
     /// streams to know where they are even when nothing visible happened.
     pub fn latest_seq(&self) -> i64 {
         *self.latest.borrow()
+    }
+
+    /// A consistent copy of the whole database at `dest` (a new file), taken
+    /// while the server runs.
+    pub fn backup_to(&self, dest: &Path) -> Result<()> {
+        if dest.exists() {
+            return Err(Error::Conflict(format!(
+                "{} exists already",
+                dest.display()
+            )));
+        }
+        let d = dest
+            .to_str()
+            .ok_or_else(|| Error::Invalid("backup path: not UTF-8".to_string()))?;
+        self.lock().execute("VACUUM INTO ?1", [d])?;
+        Ok(())
+    }
+
+    /// After restoring a backup: event numbers jump far ahead and everything
+    /// before is out of reach, so every client that saw the newer, lost
+    /// history starts over instead of resuming into numbers that now mean
+    /// something else.
+    pub fn after_restore(&self) -> Result<i64> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let high = current_seq(&tx)?.max(get_floor(&tx)?);
+        let jump = high + RESTORE_GAP;
+        tx.execute("DELETE FROM events", [])?;
+        // sqlite_sequence has no key on name: update, or add the row.
+        if tx.execute(
+            "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'events'",
+            [jump],
+        )? == 0
+        {
+            tx.execute(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES ('events', ?1)",
+                [jump],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('events_floor', ?1)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [jump.to_string()],
+        )?;
+        tx.commit()?;
+        self.latest.send_replace(jump);
+        Ok(jump)
     }
 
     /// Deletes events up to and including `upto`. Clients behind that point

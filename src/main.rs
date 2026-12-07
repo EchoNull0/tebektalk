@@ -18,6 +18,8 @@ const USAGE: &str = "usage:
   tebektalk user add NAME [--role admin|member|guest] [--display-name TEXT] [--data DIR]
   tebektalk user passwd NAME [--data DIR]
   tebektalk version        (prints the version and the program's SHA-256)
+  tebektalk backup DEST-DIR [--data DIR]    (while the server runs; DEST-DIR must not exist)
+  tebektalk restore BACKUP-DIR [--data DIR] (server stopped; the current data is kept aside)
   (every command refuses to run as root unless --allow-root)
       (both read the password from standard input)
   tebektalk import slack EXPORT-DIR [--data DIR]       (the unzipped workspace export)
@@ -39,7 +41,7 @@ fn opt(args: &[String], name: &str) -> Option<String> {
 }
 
 fn open_store(args: &[String]) -> Arc<Store> {
-    let dir = PathBuf::from(opt(args, "--data").unwrap_or_else(|| "tebektalk-data".into()));
+    let dir = data_dir(args);
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| die(&format!("{}: {e}", dir.display())));
     let db = dir.join("tebektalk.db");
     let store = Store::open(&db).unwrap_or_else(|e| die(&format!("cannot open database: {e:?}")));
@@ -237,6 +239,40 @@ fn lock_down(dir: &std::path::Path, db: &std::path::Path, allow_root: bool) {
 #[cfg(not(unix))]
 fn lock_down(_: &std::path::Path, _: &std::path::Path, _: bool) {}
 
+fn data_dir(args: &[String]) -> PathBuf {
+    PathBuf::from(opt(args, "--data").unwrap_or_else(|| "tebektalk-data".into()))
+}
+
+#[cfg(unix)]
+fn set_private(p: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn set_private(_: &std::path::Path) {}
+
+/// Copies a directory tree (regular files only); returns the file count.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<usize> {
+    if !from.is_dir() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(to)?;
+    let mut n = 0;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let t = e.file_type()?;
+        let dest = to.join(e.file_name());
+        if t.is_dir() {
+            n += copy_tree(&e.path(), &dest)?;
+        } else if t.is_file() {
+            std::fs::copy(e.path(), &dest)?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 /// Version and the SHA-256 of the running program, to compare with the
 /// published release checksums.
 fn identity() -> String {
@@ -386,6 +422,59 @@ fn main() {
             }
         }
         Some("version") => println!("{}", identity()),
+        Some("backup") => {
+            let dest = args.get(1).map(PathBuf::from).unwrap_or_else(|| die(USAGE));
+            if dest.exists() {
+                die(&format!(
+                    "{}: exists already; give a new directory",
+                    dest.display()
+                ));
+            }
+            let store = open_store(&args);
+            let data = data_dir(&args);
+            std::fs::create_dir_all(&dest)
+                .unwrap_or_else(|e| die(&format!("{}: {e}", dest.display())));
+            set_private(&dest);
+            // The database first (a consistent snapshot), then the files: a
+            // file deleted meanwhile is simply missing; none it names is.
+            store
+                .backup_to(&dest.join("tebektalk.db"))
+                .unwrap_or_else(|e| die(&format!("backup failed: {e:?}")));
+            let n = copy_tree(&data.join("files"), &dest.join("files"))
+                .unwrap_or_else(|e| die(&format!("copying files: {e}")));
+            println!("backed up the database and {n} files to {}", dest.display());
+        }
+        Some("restore") => {
+            let src = args.get(1).map(PathBuf::from).unwrap_or_else(|| die(USAGE));
+            if !src.join("tebektalk.db").is_file() {
+                die(&format!("{}: no tebektalk.db in it", src.display()));
+            }
+            let data = data_dir(&args);
+            if data.exists() {
+                // Nothing is deleted: the current data moves aside.
+                let aside = data.with_file_name(format!(
+                    "{}.before-restore-{}",
+                    data.file_name().and_then(|n| n.to_str()).unwrap_or("data"),
+                    tebektalk::util::now()
+                ));
+                std::fs::rename(&data, &aside)
+                    .unwrap_or_else(|e| die(&format!("moving {} aside: {e}", data.display())));
+                println!("the current data is now in {}", aside.display());
+            }
+            std::fs::create_dir_all(&data)
+                .unwrap_or_else(|e| die(&format!("{}: {e}", data.display())));
+            std::fs::copy(src.join("tebektalk.db"), data.join("tebektalk.db"))
+                .unwrap_or_else(|e| die(&format!("copying the database: {e}")));
+            let n = copy_tree(&src.join("files"), &data.join("files"))
+                .unwrap_or_else(|e| die(&format!("copying files: {e}")));
+            let store = open_store(&args);
+            let jump = store
+                .after_restore()
+                .unwrap_or_else(|e| die(&format!("{e:?}")));
+            println!(
+                "restored the database and {n} files; connected clients will reload (events now start after {jump})"
+            );
+        }
         Some("user") if args.get(1).map(String::as_str) == Some("passwd") => {
             let name = args.get(2).cloned().unwrap_or_else(|| die(USAGE));
             let password = read_password();
