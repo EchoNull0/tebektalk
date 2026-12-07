@@ -9,6 +9,7 @@
 <script src="/e2ee.js" defer></script>
 <script src="/app.js" defer></script>
 <script src="/secret.js" defer></script>
+<script src="/admin.js" defer></script>
 </head>
 <body>
 <main id="login" hidden>
@@ -26,6 +27,8 @@
     <header>
       <span id="me"></span>
       <button id="notify" type="button" class="link" hidden></button>
+      <button id="admin-open" type="button" class="link" hidden>Admin</button>
+      <button id="password-change" type="button" class="link" hidden>Password</button>
       <button id="logout" type="button" class="link">Sign out</button>
     </header>
     <p id="conn" class="conn" role="status"></p>
@@ -85,6 +88,24 @@
     </form>
     <p id="secret-ended" class="note" hidden>This secret chat has ended. <button id="secret-forget" type="button" class="link">Delete it from this device</button></p>
   </section>
+  <aside id="admin" class="panel" hidden aria-label="Administration">
+    <header><h2>Administration</h2><button id="admin-close" type="button" class="link" aria-label="Close administration">✕</button></header>
+    <div class="panel-scroller">
+      <p id="admin-status" role="status"></p>
+      <h3>People</h3>
+      <table id="admin-users"><thead><tr><th>Name</th><th>Role</th><th>Signs in with</th><th></th></tr></thead><tbody></tbody></table>
+      <h3>Add a person</h3>
+      <form id="admin-new">
+        <input id="admin-new-name" placeholder="user name" required maxlength="32" autocomplete="off">
+        <input id="admin-new-display" placeholder="display name" maxlength="64" autocomplete="off">
+        <select id="admin-new-role"><option value="member">member</option><option value="guest">guest</option><option value="admin">admin</option></select>
+        <input id="admin-new-password" type="password" placeholder="password (8+)" required minlength="8" autocomplete="new-password">
+        <button type="submit">Add</button>
+      </form>
+      <h3>Audit log</h3>
+      <ol id="admin-audit" class="audit"></ol>
+    </div>
+  </aside>
   <aside id="search" class="panel" hidden aria-label="Search results">
     <header><h2 id="search-title">Search</h2><button id="search-close" type="button" class="link" aria-label="Close search">✕</button></header>
     <div class="panel-scroller">

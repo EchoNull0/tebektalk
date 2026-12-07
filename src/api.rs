@@ -416,6 +416,68 @@ impl Api {
                     .ack_secret(&user, device, upto)
                     .map(|n| (200, json!({"removed": n})))
             }
+            (["api", "admin", "users"], "GET") => self
+                .store
+                .admin_users(&user)
+                .map(|v| (200, json!({"users": v}))),
+            (["api", "admin", "users", id], "POST") => {
+                let role = match body["role"].as_str() {
+                    None => None,
+                    Some(r) => match Role::parse(r) {
+                        Some(r) => Some(r),
+                        None => return Response::error(400, "role: admin, member or guest"),
+                    },
+                };
+                let disabled = body["disabled"].as_bool();
+                self.store
+                    .admin_update_user(&user, parse_id(id), role, disabled)
+                    .map(|v| (200, v))
+            }
+            (["api", "admin", "users", id, "password"], "POST") => {
+                let password = body["password"].as_str().unwrap_or("");
+                if password.chars().count() < 8 {
+                    return Response::error(400, "password: at least 8 characters");
+                }
+                match auth::hash_password(password) {
+                    Ok(h) => self
+                        .store
+                        .admin_set_password(&user, parse_id(id), &h)
+                        .map(|_| (200, json!({}))),
+                    Err(e) => Err(Error::Db(e)),
+                }
+            }
+            (["api", "admin", "audit"], "GET") => {
+                let before = query_param(&req.query, "before").and_then(|s| s.parse().ok());
+                self.store
+                    .audit_log(&user, before, 100)
+                    .map(|v| (200, json!({"entries": v})))
+            }
+            (["api", "me", "password"], "POST") => {
+                let current = body["current"].as_str().unwrap_or("");
+                let new = body["new"].as_str().unwrap_or("");
+                if new.chars().count() < 8 {
+                    return Response::error(400, "new password: at least 8 characters");
+                }
+                let stored = match self.store.password_hash_of(&user) {
+                    Ok(h) => h,
+                    Err(e) => return from_err(e),
+                };
+                let Some(stored) = stored else {
+                    return Response::error(400, "this account signs in with the company account");
+                };
+                if !auth::verify_password(current, Some(&stored)) {
+                    return Response::error(403, "the current password is wrong");
+                }
+                let token = session_token(req.authorization.as_deref(), req.cookie.as_deref())
+                    .unwrap_or_default();
+                match auth::hash_password(new) {
+                    Ok(h) => self
+                        .store
+                        .change_own_password(&user, &h, &token)
+                        .map(|_| (200, json!({}))),
+                    Err(e) => Err(Error::Db(e)),
+                }
+            }
             (["api", "push", "test"], "POST") => {
                 let Some(p) = self.push.get() else {
                     return Response::error(404, "notifications are not enabled");
@@ -517,9 +579,14 @@ impl Api {
             .ok_or_else(|| Error::Invalid("role: admin, member or guest".into()))?;
         let hash = auth::hash_password(password).map_err(Error::Db)?;
         let display = body["display_name"].as_str().unwrap_or("");
-        self.store
-            .create_user(name, display, &hash, role)
-            .map(|u| (201, u.json()))
+        let u = self.store.create_user(name, display, &hash, role)?;
+        self.store.record_audit(
+            actor,
+            "user_created",
+            Some(u.id),
+            &json!({"role": role.as_str()}),
+        )?;
+        Ok((201, u.json()))
     }
 }
 

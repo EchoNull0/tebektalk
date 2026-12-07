@@ -8,6 +8,7 @@
 
 use crate::util::{now, now_ms, random_token, token_hash};
 
+mod admin;
 mod import;
 mod secret;
 pub use import::{Import, ImportChannel, ImportMessage, ImportReport, ImportUser, channel_name};
@@ -19,7 +20,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::watch;
 
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
 /// Push subscriptions kept per user (browsers and devices); the oldest go.
 pub const MAX_PUSH_SUBS: i64 = 10;
 pub const MAX_BODY_CHARS: usize = 8000;
@@ -1962,6 +1963,10 @@ fn migrate(c: &Connection) -> Result<()> {
     if v < 13 {
         // Imported people, waiting to be claimed by a company sign-in.
         c.execute_batch(import::SCHEMA_V13)?;
+    }
+    if v < 14 {
+        // Audit log of administrative actions.
+        c.execute_batch(admin::SCHEMA_V14)?;
     }
     Ok(())
 }

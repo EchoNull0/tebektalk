@@ -99,6 +99,7 @@ async function start() {
   connect();
   setupPush();
   if (window.Secret) window.Secret.start(askedSecret || null);
+  if (window.Admin) window.Admin.start();
 }
 
 function showLogin() {
@@ -296,6 +297,14 @@ function apply(ev) {
       break;
     }
     case "user_created": S.users.set(d.id, d); renderSidebar(); break;
+    case "user_updated": {
+      const u = S.users.get(d.id);
+      if (d.disabled) S.users.delete(d.id);
+      else S.users.set(d.id, Object.assign(u || {}, d));
+      renderSidebar();
+      if (window.Admin) window.Admin.refresh();
+      break;
+    }
     case "secret_chat_started":
     case "secret_chat_ended":
     case "secret_message":

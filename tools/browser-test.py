@@ -7,7 +7,7 @@ Needs playwright with chromium installed. Two people (two browser contexts)
 use the client at once; the server is restarted in the middle to check that
 the client reconnects and catches up.
 """
-import base64, json, os, shutil, subprocess, sys, time, urllib.request
+import base64, json, os, shutil, subprocess, sys, time, urllib.error, urllib.request
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -110,6 +110,7 @@ def call(method, path, body=None, token=None):
 
 run(["user", "add", "ana", "--display-name", "Ana Kim"], "password-123\n")
 run(["user", "add", "ben", "--display-name", "Ben Lee"], "password-123\n")
+run(["user", "add", "boss", "--role", "admin", "--display-name", "The Boss"], "password-123\n")
 server = serve()
 
 T = 8000  # ms
@@ -529,6 +530,47 @@ try:
         b.click("#logout")
         expect(b.locator("#login")).to_be_visible(timeout=T)
         check("sign out returns to the sign-in form", True)
+
+        # administration: an admin adds a person, changes the role, turns
+        # them off; it is all in the audit log; and changes own password
+        c = browser.new_context().new_page()
+        c.on("pageerror", lambda e: errors.append(str(e)))
+        sign_in(c, "boss")
+        expect(c.locator("#me")).to_have_text("The Boss", timeout=T)
+        check("members see no admin button", a.locator("#admin-open").is_hidden())
+        c.click("#admin-open")
+        expect(c.locator("#admin-users tr[data-user=ana]")).to_be_visible(timeout=T)
+        c.fill("#admin-new-name", "dana")
+        c.fill("#admin-new-display", "Dana Choi")
+        c.fill("#admin-new-password", "password-456")
+        c.click("#admin-new button[type=submit]")
+        row = c.locator("#admin-users tr[data-user=dana]")
+        expect(row).to_be_visible(timeout=T)
+        row.locator("select").select_option("guest")
+        expect(c.locator("#admin-audit li").first).to_contain_text("role member → guest", timeout=T)
+        c.once("dialog", lambda d: d.accept())
+        row.locator("button.toggle").click()
+        expect(row).to_have_class("off", timeout=T)
+        r = urllib.request.Request(BASE + "/api/login", method="POST",
+                                   data=json.dumps({"name": "dana", "password": "password-456"}).encode())
+        r.add_header("content-type", "application/json")
+        try:
+            urllib.request.urlopen(r, timeout=5)
+            refused = False
+        except urllib.error.HTTPError as e:
+            refused = e.code == 401
+        check("a person turned off cannot sign in", refused)
+        audit = c.locator("#admin-audit").inner_text()
+        check("the audit log has every step", "added (member)" in audit and "turned off" in audit
+              and "role member → guest" in audit)
+        answers = iter(["password-123", "boss-new-password"])
+        c.on("dialog", lambda d: d.accept(next(answers, "")))
+        c.click("#password-change")
+        c.wait_for_timeout(1500)
+        r = urllib.request.Request(BASE + "/api/login", method="POST",
+                                   data=json.dumps({"name": "boss", "password": "boss-new-password"}).encode())
+        r.add_header("content-type", "application/json")
+        check("an admin changes their own password", urllib.request.urlopen(r, timeout=5).status == 200)
 
         check("no script errors: " + "; ".join(errors[:3]),
               not [e for e in errors if "401" not in e and "400" not in e and "Failed to load resource" not in e and "WebSocket" not in e])

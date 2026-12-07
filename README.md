@@ -48,6 +48,17 @@ the release's `SHA256SUMS`. Releases are reproducible and carry a signed
 build provenance: `gh attestation verify FILE --repo EchoNull0/tebektalk`.
 What is protected against what: `SECURITY.md`.
 
+## Administration
+
+Admins get an **Admin** panel in the web client: everyone's account and how
+they sign in, change a role, turn someone off (signed out at once, cannot
+sign in), set a password, add people, and an audit log of all of it
+(`GET /api/admin/users`, `POST /api/admin/users/ID` with `role` and/or
+`disabled`, `POST /api/admin/users/ID/password`, `GET /api/admin/audit`).
+An admin cannot change or turn off their own account. Everyone can change
+their own password (**Password**; `POST /api/me/password` with `current`
+and `new`), which signs out their other sessions.
+
 ## Backups
 
     tebektalk backup /backups/tebektalk-2026-12-07     # while the server runs
