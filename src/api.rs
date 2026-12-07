@@ -93,6 +93,8 @@ pub struct Api {
     pub inquiry: std::sync::OnceLock<Inquiry>,
     /// Company-account sign-in, when configured.
     pub oidc: std::sync::OnceLock<Arc<crate::oidc::Oidc>>,
+    /// Web Push, when the worker runs.
+    pub push: std::sync::OnceLock<Arc<crate::webpush::Push>>,
 }
 
 /// A cookie's value from a Cookie header.
@@ -313,6 +315,40 @@ impl Api {
                 self.store
                     .mark_read(&user, parse_id(id), mid)
                     .map(|p| (200, p))
+            }
+            (["api", "push"], "GET") => match self.push.get() {
+                Some(p) => self
+                    .store
+                    .push_sub_count(&user)
+                    .map(|n| (200, json!({"enabled": true, "key": p.vapid.public, "subscriptions": n}))),
+                None => Ok((200, json!({"enabled": false}))),
+            },
+            (["api", "push", "subscribe"], "POST") => {
+                let Some(p) = self.push.get() else {
+                    return Response::error(404, "notifications are not enabled");
+                };
+                match crate::webpush::check_subscription(p, &body) {
+                    Ok((endpoint, key, auth)) => self
+                        .store
+                        .add_push_sub(&user, &endpoint, &key, &auth)
+                        .map(|_| (201, json!({}))),
+                    Err(e) => Err(Error::Invalid(e)),
+                }
+            }
+            (["api", "push", "unsubscribe"], "POST") => {
+                let endpoint = body["endpoint"].as_str().unwrap_or("");
+                self.store
+                    .remove_push_sub(&user, endpoint)
+                    .map(|removed| (200, json!({"removed": removed})))
+            }
+            (["api", "push", "test"], "POST") => {
+                let Some(p) = self.push.get() else {
+                    return Response::error(404, "notifications are not enabled");
+                };
+                self.store.queue_test_push(&user).map(|_| {
+                    p.wake.notify_one();
+                    (202, json!({}))
+                })
             }
             _ => return Response::error(404, "no such endpoint"),
         };

@@ -43,6 +43,14 @@ impl Drop for Registration<'_> {
 }
 
 impl Hub {
+    /// Whether the user has an event stream open (the chat is open somewhere).
+    pub fn online(&self, user: i64) -> bool {
+        self.streams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&user)
+    }
+
     pub fn register(&self, user: i64) -> Registration<'_> {
         let (tx, rx) = mpsc::channel(QUEUE);
         let id = self.next.fetch_add(1, Ordering::Relaxed);

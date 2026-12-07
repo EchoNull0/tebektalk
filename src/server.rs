@@ -41,6 +41,7 @@ impl App {
                 hub: Arc::new(crate::signal::Hub::default()),
                 inquiry: std::sync::OnceLock::new(),
                 oidc: std::sync::OnceLock::new(),
+                push: std::sync::OnceLock::new(),
             },
         })
     }

@@ -13,7 +13,9 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use tokio::sync::watch;
 
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
+/// Push subscriptions kept per user (browsers and devices); the oldest go.
+pub const MAX_PUSH_SUBS: i64 = 10;
 pub const MAX_BODY_CHARS: usize = 8000;
 pub const MAX_DM_MEMBERS: usize = 8;
 /// Distinct reactions on one message.
@@ -422,6 +424,161 @@ impl Store {
         Ok(())
     }
 
+    // ---- Web Push ----
+
+    /// The VAPID private key, made on first use and kept in `meta`.
+    pub fn vapid_secret(&self) -> Result<Vec<u8>> {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let c = self.lock();
+        let found: Option<String> = c
+            .query_row("SELECT value FROM meta WHERE key = 'vapid_key'", [], |r| r.get(0))
+            .optional()?;
+        if let Some(k) = found {
+            return b64
+                .decode(k)
+                .map_err(|_| Error::Db("meta vapid_key: bad base64".into()));
+        }
+        let key = loop {
+            let b = crate::util::random_bytes::<32>();
+            if p256::SecretKey::from_slice(&b).is_ok() {
+                break b;
+            }
+        };
+        c.execute(
+            "INSERT INTO meta (key, value) VALUES ('vapid_key', ?1)",
+            [b64.encode(key)],
+        )?;
+        Ok(key.to_vec())
+    }
+
+    /// Records a browser's subscription for the actor. The same browser
+    /// signed in as someone else moves to that person.
+    pub fn add_push_sub(&self, actor: &User, endpoint: &str, p256dh: &str, auth: &str) -> Result<()> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO push_subs (user_id, endpoint, p256dh, auth, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (endpoint) DO UPDATE SET
+               user_id = excluded.user_id, p256dh = excluded.p256dh,
+               auth = excluded.auth, created_at = excluded.created_at",
+            params![actor.id, endpoint, p256dh, auth, now()],
+        )?;
+        tx.execute(
+            "DELETE FROM push_subs WHERE user_id = ?1 AND id NOT IN
+               (SELECT id FROM push_subs WHERE user_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2)",
+            params![actor.id, MAX_PUSH_SUBS],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Forgets the actor's subscription (signing out, or notifications off).
+    pub fn remove_push_sub(&self, actor: &User, endpoint: &str) -> Result<bool> {
+        let n = self.lock().execute(
+            "DELETE FROM push_subs WHERE user_id = ?1 AND endpoint = ?2",
+            params![actor.id, endpoint],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn push_sub_count(&self, actor: &User) -> Result<i64> {
+        Ok(self.lock().query_row(
+            "SELECT count(*) FROM push_subs WHERE user_id = ?1",
+            [actor.id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The push service said the subscription is gone.
+    pub fn drop_push_sub(&self, id: i64) -> Result<()> {
+        self.lock().execute("DELETE FROM push_subs WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// A notification to all of the actor's browsers, to check that they work.
+    pub fn queue_test_push(&self, actor: &User) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO push_queue (user_id, message_id, created_at) VALUES (?1, NULL, ?2)",
+            params![actor.id, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Takes up to `n` queued notifications off the queue, with what to send
+    /// and where. Messages deleted, or no longer readable, are dropped.
+    pub fn take_push_batch(&self, n: usize) -> Result<Vec<PushJob>> {
+        let mut c = self.lock();
+        let tx = c.transaction()?;
+        let queued: Vec<(i64, i64, Option<i64>)> = {
+            let mut st = tx.prepare(
+                "SELECT id, user_id, message_id FROM push_queue ORDER BY id LIMIT ?1",
+            )?;
+            st.query_map([n as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<_, _>>()?
+        };
+        let mut jobs = Vec::new();
+        for (qid, uid, mid) in queued {
+            tx.execute("DELETE FROM push_queue WHERE id = ?1", [qid])?;
+            let subs: Vec<PushSub> = {
+                let mut st = tx.prepare_cached(
+                    "SELECT p.id, p.endpoint, p.p256dh, p.auth FROM push_subs p
+                     JOIN users u ON u.id = p.user_id
+                     WHERE p.user_id = ?1 AND u.disabled = 0 ORDER BY p.id",
+                )?;
+                st.query_map([uid], |r| {
+                    Ok(PushSub {
+                        id: r.get(0)?,
+                        endpoint: r.get(1)?,
+                        p256dh: r.get(2)?,
+                        auth: r.get(3)?,
+                    })
+                })?
+                .collect::<std::result::Result<_, _>>()?
+            };
+            if subs.is_empty() {
+                continue;
+            }
+            let Some(mid) = mid else {
+                jobs.push(PushJob { user_id: uid, always: true, note: PushNote::Test, subs });
+                continue;
+            };
+            let found: Option<(i64, String, String, String, bool, String)> = tx
+                .query_row(
+                    "SELECT m.channel_id, ch.kind, ch.name, coalesce(nullif(u.display_name, ''), u.name),
+                            EXISTS (SELECT 1 FROM members x WHERE x.channel_id = m.channel_id AND x.user_id = ?2),
+                            m.body
+                     FROM messages m JOIN channels ch ON ch.id = m.channel_id
+                     JOIN users u ON u.id = m.user_id
+                     WHERE m.id = ?1 AND m.deleted_at IS NULL",
+                    params![mid, uid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .optional()?;
+            let Some((channel_id, kind, name, sender, member, text)) = found else {
+                continue;
+            };
+            if !member {
+                continue;
+            }
+            jobs.push(PushJob {
+                user_id: uid,
+                always: false,
+                note: PushNote::Message {
+                    channel_id,
+                    message_id: mid,
+                    channel: (kind != "dm").then_some(name),
+                    sender,
+                    text,
+                },
+                subs,
+            });
+        }
+        tx.commit()?;
+        Ok(jobs)
+    }
+
     pub fn pending_inquiries(&self) -> Result<i64> {
         Ok(self
             .lock()
@@ -727,6 +884,7 @@ impl Store {
         }
         set_mentions(&tx, mid, channel_id, &mention_names)?;
         index_message(&tx, mid, Some(body))?;
+        queue_push(&tx, mid, channel_id, actor.id, thread_root, mention_all)?;
         // Posting means having read the channel up to here.
         tx.execute(
             "UPDATE members SET last_read = max(last_read, ?1) WHERE channel_id = ?2 AND user_id = ?3",
@@ -1512,6 +1670,30 @@ fn migrate(c: &Connection) -> Result<()> {
             COMMIT;",
         )?;
     }
+    if v < 9 {
+        // Web Push: browsers' subscriptions, and notifications waiting to
+        // be sent (message_id NULL: a test notification).
+        c.execute_batch(
+            "BEGIN;
+            CREATE TABLE push_subs (
+                id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id),
+                endpoint TEXT NOT NULL UNIQUE,
+                p256dh TEXT NOT NULL,
+                auth TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX push_subs_user ON push_subs (user_id);
+            CREATE TABLE push_queue (
+                id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                message_id INTEGER,
+                created_at INTEGER NOT NULL
+            );
+            UPDATE meta SET value = '9' WHERE key = 'schema_version';
+            COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -1708,6 +1890,58 @@ pub fn parse_mentions(body: &str) -> (Vec<String>, bool) {
 
 /// Records which channel members a message mentions (people outside the
 /// channel cannot see it, so mentioning them does nothing).
+/// Queues notifications for a new message: to members with a subscription
+/// who are in a DM, are mentioned (by name or @channel), or wrote the thread
+/// it replies to. The worker skips those who have the chat open.
+fn queue_push(
+    c: &Connection,
+    message_id: i64,
+    channel_id: i64,
+    author: i64,
+    thread_root: Option<i64>,
+    mention_all: bool,
+) -> Result<()> {
+    c.execute(
+        "INSERT INTO push_queue (user_id, message_id, created_at)
+         SELECT m.user_id, ?1, ?2 FROM members m JOIN users u ON u.id = m.user_id
+         WHERE m.channel_id = ?3 AND m.user_id != ?4 AND u.disabled = 0
+           AND EXISTS (SELECT 1 FROM push_subs p WHERE p.user_id = m.user_id)
+           AND ((SELECT kind FROM channels WHERE id = ?3) = 'dm'
+                OR ?5
+                OR EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = ?1 AND x.user_id = m.user_id)
+                OR m.user_id = (SELECT user_id FROM messages WHERE id = ?6))",
+        params![message_id, now(), channel_id, author, mention_all, thread_root],
+    )?;
+    Ok(())
+}
+
+pub struct PushSub {
+    pub id: i64,
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+}
+
+pub enum PushNote {
+    Test,
+    Message {
+        channel_id: i64,
+        message_id: i64,
+        /// Channel name; None for direct messages.
+        channel: Option<String>,
+        sender: String,
+        text: String,
+    },
+}
+
+pub struct PushJob {
+    pub user_id: i64,
+    /// Send even if the user has the chat open (test notifications).
+    pub always: bool,
+    pub note: PushNote,
+    pub subs: Vec<PushSub>,
+}
+
 fn set_mentions(c: &Connection, message_id: i64, channel_id: i64, names: &[String]) -> Result<()> {
     c.execute("DELETE FROM mentions WHERE message_id = ?1", [message_id])?;
     let mut find = c.prepare_cached(

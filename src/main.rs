@@ -10,6 +10,7 @@ const USAGE: &str = "usage:
                    [--widget-origins ORIGINS]]   (SMTP server in TEBEKTALK_SMTP)
                   [--oidc-issuer URL --oidc-client-id ID --public-url URL [--oidc-label TEXT]]
                                                  (client secret in TEBEKTALK_OIDC_SECRET)
+                  [--no-push | [--push-subject mailto:ADDR|URL] [--push-preview on|off]]
   tebektalk bot add NAME [--display-name TEXT] [--data DIR]
       (prints a token for the bot to use as Authorization: Bearer)
   tebektalk user add NAME [--role admin|member|guest] [--display-name TEXT] [--data DIR]
@@ -132,6 +133,41 @@ fn setup_oidc(args: &[String], app: &tebektalk::server::App) {
 /// Peer-to-peer file settings: `--ice-servers JSON` (RTCIceServer list, e.g.
 /// a TURN server) and `--stun ADDR` (run the built-in STUN server on a UDP
 /// address; browsers use it at this server's host name).
+/// Web Push (browser notifications), on unless `--no-push`.
+fn setup_push(args: &[String], app: &tebektalk::server::App, store: &Store) -> Option<Arc<tebektalk::webpush::Push>> {
+    if args.iter().any(|a| a == "--no-push") {
+        return None;
+    }
+    let subject = opt(args, "--push-subject").or_else(|| opt(args, "--public-url"));
+    if let Some(s) = &subject
+        && !(s.starts_with("mailto:") || s.starts_with("https://"))
+    {
+        die("--push-subject: mailto:ADDRESS or https://URL");
+    }
+    let preview = match opt(args, "--push-preview").as_deref() {
+        None | Some("on") => true,
+        Some("off") => false,
+        Some(_) => die("--push-preview: on or off"),
+    };
+    // Extra push hosts: only for tests against a local stand-in service.
+    let extra_hosts = std::env::var("TEBEKTALK_PUSH_TEST_HOSTS")
+        .map(|v| v.split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect())
+        .unwrap_or_default();
+    let secret = store
+        .vapid_secret()
+        .unwrap_or_else(|e| die(&format!("VAPID key: {e:?}")));
+    let vapid = tebektalk::webpush::Vapid::from_secret(&secret, subject)
+        .unwrap_or_else(|e| die(&e));
+    let push = Arc::new(tebektalk::webpush::Push {
+        vapid,
+        extra_hosts,
+        preview,
+        wake: Default::default(),
+    });
+    let _ = app.api.push.set(push.clone());
+    Some(push)
+}
+
 fn rtc_config(args: &[String]) -> (serde_json::Value, Option<String>) {
     let ice: serde_json::Value = match opt(args, "--ice-servers") {
         Some(j) => serde_json::from_str(&j)
@@ -163,6 +199,7 @@ fn main() {
             let app = tebektalk::server::App::new(store.clone());
             let mailer = setup_inquiries(&args, &app);
             setup_oidc(&args, &app);
+            let push = setup_push(&args, &app, &store);
             let rt = tokio::runtime::Runtime::new().unwrap_or_else(|e| die(&e.to_string()));
             rt.block_on(async {
                 let listener = tokio::net::TcpListener::bind(&listen)
@@ -184,6 +221,9 @@ fn main() {
                         to,
                         wake,
                     ));
+                }
+                if let Some(p) = push {
+                    tokio::spawn(tebektalk::webpush::run(store.clone(), app.api.hub.clone(), p));
                 }
                 tebektalk::server::serve(listener, app).await;
             });
