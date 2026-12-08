@@ -912,6 +912,10 @@ async fn picture_previews_from_the_uploader_only() {
     assert_eq!(r.status, 200);
     assert_eq!(r.body, small);
     assert_eq!(r.header("content-type").as_deref(), Some("image/webp"));
+    let h = head(&s.addr, &tb, &format!("/api/thumbs/{fid}"), "").await;
+    assert_eq!(h.status, 200);
+    assert!(h.body.is_empty());
+    assert_eq!(h.header("content-length"), Some(small.len().to_string()));
     assert_eq!(
         r.header("x-content-type-options").as_deref(),
         Some("nosniff")
@@ -967,4 +971,49 @@ async fn picture_previews_from_the_uploader_only() {
     assert_eq!(stored_files(&s.dir).len(), 4);
     assert_eq!(s.store.prune_pending_files(-1).unwrap(), 3);
     assert!(stored_files(&s.dir).is_empty());
+}
+
+async fn head(addr: &str, token: &str, path: &str, extra: &str) -> Reply {
+    let head = format!(
+        "HEAD {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n{extra}\r\n"
+    );
+    raw(addr, &head, b"").await
+}
+
+#[tokio::test]
+async fn head_is_get_without_the_body() {
+    let s = start("head", true).await;
+    let (ta, _) = login(&s.addr, &s.store, "ana", Role::Member).await;
+    let ch = post_json(&s.addr, &ta, "/api/channels", &json!({"name": "team"}))
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    let data = vec![7u8; 5000];
+    let id = upload(&s.addr, &ta, ch, "a.bin", "application/octet-stream", &data)
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    let file = format!("/api/files/{id}");
+    for path in ["/", "/app.js", "/icons/icon-192.png", file.as_str()] {
+        let g = get(&s.addr, &ta, path).await;
+        let h = head(&s.addr, &ta, path, "").await;
+        assert_eq!(g.status, 200, "{path}");
+        assert_eq!(h.status, 200, "{path}");
+        assert!(h.body.is_empty(), "{path}");
+        assert_eq!(
+            h.header("content-length"),
+            Some(g.body.len().to_string()),
+            "{path}"
+        );
+        assert_eq!(h.header("content-type"), g.header("content-type"), "{path}");
+    }
+    let r = head(&s.addr, &ta, &file, "Range: bytes=10-19\r\n").await;
+    assert_eq!(r.status, 206);
+    assert!(r.body.is_empty());
+    assert_eq!(r.header("content-length").as_deref(), Some("10"));
+    // Still only for those who may read it, and not for the API at large.
+    assert_eq!(head(&s.addr, "nope", &file, "").await.status, 401);
+    assert_ne!(head(&s.addr, &ta, "/api/state", "").await.status, 200);
 }

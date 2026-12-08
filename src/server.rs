@@ -306,14 +306,13 @@ async fn respond(
         body: String::new(),
         client_ip: peer,
     };
-    if request_base.method == "GET"
-        && let Some(r) = crate::web::asset(&request_base.path, app.avatar_kit.get().is_some())
-    {
+    // HEAD is GET without the body (hyper leaves it out); link checkers,
+    // download managers and `curl -I` ask this way.
+    let read = matches!(request_base.method.as_str(), "GET" | "HEAD");
+    if read && let Some(r) = crate::web::asset(&request_base.path, app.avatar_kit.get().is_some()) {
         return Ok(build(r));
     }
-    if request_base.method == "GET"
-        && let Some(png) = crate::web::icon(&request_base.path)
-    {
+    if read && let Some(png) = crate::web::icon(&request_base.path) {
         return Ok(hyper::Response::builder()
             .status(200)
             .header("content-type", "image/png")
@@ -322,7 +321,7 @@ async fn respond(
             .body(full(png))
             .unwrap_or_else(|_| build(Response::error(500, "internal error"))));
     }
-    if request_base.method == "GET"
+    if read
         && let Some(kit) = app.avatar_kit.get()
         && let Some((ctype, body)) = kit.get(&request_base.path)
     {
@@ -334,7 +333,7 @@ async fn respond(
             .body(full(body))
             .unwrap_or_else(|_| build(Response::error(500, "internal error"))));
     }
-    if request_base.method == "GET"
+    if read
         && let Some(r) = crate::web::widget_asset(
             &request_base.path,
             app.api.inquiry.get().map(|i| i.widget_origins.as_slice()),
@@ -354,11 +353,11 @@ async fn respond(
     if request_base.path.starts_with("/api/thumbs/") {
         match request_base.method.as_str() {
             "POST" => return Ok(upload_thumb(app, req, request_base).await),
-            "GET" => return Ok(download_thumb(app, request_base).await),
+            "GET" | "HEAD" => return Ok(download_thumb(app, request_base).await),
             _ => {}
         }
     }
-    if request_base.path.starts_with("/api/files/") && request_base.method == "GET" {
+    if request_base.path.starts_with("/api/files/") && read {
         let range = header(&req, "range");
         let if_range = header(&req, "if-range");
         return Ok(download(app, request_base, range, if_range).await);
