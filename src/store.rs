@@ -231,8 +231,14 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Store> {
+    fn init(mut conn: Connection) -> Result<Store> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Writes take the write lock when they begin, where a busy lock is
+        // waited for. A deferred transaction that reads first and then
+        // writes gets SQLITE_BUSY at once, without waiting, if the lock is
+        // taken in between, and a reading connection takes it for a moment
+        // whenever it catches the WAL index header mid-update.
+        conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // A message is acknowledged only after it is durable.
         conn.pragma_update(None, "synchronous", "FULL")?;
