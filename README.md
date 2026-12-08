@@ -3,11 +3,18 @@
 A self-hosted team chat server: one binary, one SQLite file, no user or
 message limits, single sign-on included.
 
-> **Status: early development (stage 6 of 8).** Accounts, channels, direct
+> **Status: feature-complete preview, paused.** Accounts, channels, direct
 > messages, threads, reactions, editing and deleting, mentions, unread counts
-> kept on the server, search that works for Korean, file attachments,
-> company-account sign-in (OpenID Connect), browser notifications (Web Push),
-> a resumable event stream and a web client.
+> kept on the server, search that works for Korean, file attachments (on disk
+> or in an S3 bucket), company-account sign-in (OpenID Connect), browser
+> notifications (Web Push), end-to-end encrypted one-to-one chats, voice and
+> video calls with avatars and on-device captions, Slack/Mattermost import,
+> backups, an admin page, a resumable event stream and a web client.
+>
+> Everything is covered by automated tests (Rust, and real browsers in CI),
+> but it has **not yet been run by a real team**, and there is no release
+> yet. Active development is paused; bug reports and feedback in GitHub
+> issues are welcome and will be answered.
 >
 > Files can also be sent **directly**, browser to browser (WebRTC): the
 > server stores only the name and size, so large files cost it no disk or
