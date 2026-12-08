@@ -310,7 +310,7 @@ async fn respond(
     // download managers and `curl -I` ask this way.
     let read = matches!(request_base.method.as_str(), "GET" | "HEAD");
     if read && let Some(r) = crate::web::asset(&request_base.path, app.avatar_kit.get().is_some()) {
-        return Ok(build(r));
+        return Ok(static_text(&req, &request_base.path, r));
     }
     if read && let Some(png) = crate::web::icon(&request_base.path) {
         return Ok(hyper::Response::builder()
@@ -339,7 +339,7 @@ async fn respond(
             app.api.inquiry.get().map(|i| i.widget_origins.as_slice()),
         )
     {
-        return Ok(build(r));
+        return Ok(static_text(&req, &request_base.path, r));
     }
     if request_base.method == "GET" && request_base.path == "/api/oidc/login" {
         return Ok(oidc_login(app).await);
@@ -387,6 +387,23 @@ fn build(r: Response) -> HyperResponse {
     }
     b.body(full(r.body))
         .unwrap_or_else(|_| hyper::Response::new(full("internal error")))
+}
+
+/// A compiled-in web file: revalidated with its ETag (they are `no-cache`,
+/// so every load asks), gzip for clients that take it.
+fn static_text(req: &hyper::Request<Incoming>, path: &str, r: Response) -> HyperResponse {
+    let (status, headers, body) = crate::web::finish(
+        path,
+        r,
+        header(req, "accept-encoding").as_deref(),
+        header(req, "if-none-match").as_deref(),
+    );
+    let mut b = hyper::Response::builder().status(status);
+    for (k, v) in &headers {
+        b = b.header(k, v);
+    }
+    b.body(full(body))
+        .unwrap_or_else(|_| build(Response::error(500, "internal error")))
 }
 
 fn redirect(to: &str, cookies: &[String]) -> HyperResponse {

@@ -1017,3 +1017,64 @@ async fn head_is_get_without_the_body() {
     assert_eq!(head(&s.addr, "nope", &file, "").await.status, 401);
     assert_ne!(head(&s.addr, &ta, "/api/state", "").await.status, 200);
 }
+
+#[tokio::test]
+async fn web_files_are_revalidated_and_compressed() {
+    let s = start("webgz", false).await;
+    let plain = get_range(&s.addr, "", "/app.js", "").await;
+    assert_eq!(plain.status, 200);
+    assert_eq!(plain.header("content-encoding"), None);
+    let tag = plain.header("etag").unwrap();
+    assert!(tag.starts_with('"') && !tag.ends_with("-gz\""), "{tag}");
+
+    let gz = get_range(&s.addr, "", "/app.js", "Accept-Encoding: gzip, br\r\n").await;
+    assert_eq!(gz.status, 200);
+    assert_eq!(gz.header("content-encoding").as_deref(), Some("gzip"));
+    assert_eq!(gz.header("vary").as_deref(), Some("Accept-Encoding"));
+    assert_eq!(gz.header("content-type"), plain.header("content-type"));
+    assert!(gz.header("content-security-policy").is_some());
+    let n = gz.body.len();
+    assert!(n * 2 < plain.body.len(), "{n} of {}", plain.body.len());
+    let inflated = miniz_oxide::inflate::decompress_to_vec(&gz.body[10..n - 8]).unwrap();
+    assert_eq!(inflated, plain.body);
+    let gz_tag = gz.header("etag").unwrap();
+    assert_eq!(gz_tag, format!("{}-gz\"", &tag[..tag.len() - 1]));
+    // HEAD tells the size of what GET would send.
+    let h = head(&s.addr, "", "/app.js", "Accept-Encoding: gzip\r\n").await;
+    assert_eq!(h.header("content-length"), Some(n.to_string()));
+
+    // Either copy's tag means the client has the file.
+    for (t, enc) in [
+        (&tag, ""),
+        (&gz_tag, "Accept-Encoding: gzip\r\n"),
+        (&gz_tag, ""),
+    ] {
+        let r = get_range(
+            &s.addr,
+            "",
+            "/app.js",
+            &format!("If-None-Match: {t}\r\n{enc}"),
+        )
+        .await;
+        assert_eq!(r.status, 304, "{t} {enc}");
+        assert!(r.body.is_empty());
+        assert!(r.header("etag").is_some());
+    }
+    let r = get_range(&s.addr, "", "/app.js", "If-None-Match: \"other\"\r\n").await;
+    assert_eq!(r.status, 200);
+    // A different file has a different tag.
+    let css = get_range(&s.addr, "", "/app.css", "").await;
+    assert_ne!(css.header("etag"), Some(tag.clone()));
+    let r = get_range(
+        &s.addr,
+        "",
+        "/app.css",
+        &format!("If-None-Match: {tag}\r\n"),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    // Refused or tiny: as is.
+    let r = get_range(&s.addr, "", "/app.js", "Accept-Encoding: gzip;q=0\r\n").await;
+    assert_eq!(r.header("content-encoding"), None);
+    assert_eq!(r.body, plain.body);
+}

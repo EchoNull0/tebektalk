@@ -136,8 +136,160 @@ pub fn asset(path: &str, wasm: bool) -> Option<Response> {
     })
 }
 
+/// A compiled-in text file, prepared once: its validator and, when it
+/// shrinks, a gzip copy.
+pub struct Prepared {
+    /// Strong validator of the plain bytes; the gzip copy adds `-gz`.
+    tag: String,
+    gzip: Option<Vec<u8>>,
+}
+
+/// Same path, same bytes (they are compiled in), so the work is done once.
+fn prepared(path: &str, body: &str) -> std::sync::Arc<Prepared> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<Prepared>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(p) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(path) {
+        return p.clone();
+    }
+    use sha2::Digest;
+    let h = sha2::Sha256::digest(body.as_bytes());
+    let tag: String = h[..12].iter().map(|b| format!("{b:02x}")).collect();
+    let gz = gzip(body.as_bytes());
+    let p = Arc::new(Prepared {
+        tag,
+        // Small files and ones that do not shrink go as they are.
+        gzip: (body.len() >= 1024 && gz.len() < body.len()).then_some(gz),
+    });
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_string(), p.clone());
+    p
+}
+
+/// RFC 1952 member: header, raw deflate, CRC-32 and length.
+fn gzip(data: &[u8]) -> Vec<u8> {
+    // No name, no time (the same bytes every run), unknown OS.
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+    out.extend(miniz_oxide::deflate::compress_to_vec(data, 9));
+    out.extend(crc32fast::hash(data).to_le_bytes());
+    out.extend((data.len() as u32).to_le_bytes());
+    out
+}
+
+/// Whether the client takes gzip (`Accept-Encoding`, `q=0` refuses).
+fn accepts_gzip(accept: Option<&str>) -> bool {
+    let Some(accept) = accept else { return false };
+    let mut star = None;
+    for item in accept.split(',') {
+        let mut parts = item.split(';');
+        let coding = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let q = parts
+            .filter_map(|p| p.trim().strip_prefix("q=").or(p.trim().strip_prefix("Q=")))
+            .filter_map(|v| v.trim().parse::<f32>().ok())
+            .next()
+            .unwrap_or(1.0);
+        match coding.as_str() {
+            "gzip" | "x-gzip" => return q > 0.0,
+            "*" => star = Some(q > 0.0),
+            _ => {}
+        }
+    }
+    star.unwrap_or(false)
+}
+
+/// Whether `If-None-Match` names this file (weak comparison: either copy).
+fn not_modified(if_none_match: Option<&str>, tag: &str) -> bool {
+    let Some(v) = if_none_match else { return false };
+    v.split(',').any(|t| {
+        let t = t.trim();
+        let t = t.strip_prefix("W/").unwrap_or(t);
+        t == "*" || t == format!("\"{tag}\"") || t == format!("\"{tag}-gz\"")
+    })
+}
+
+/// A compiled-in text response as sent: 304 when the client already has
+/// it, gzip when it takes that. Headers of `r` are kept.
+pub fn finish(
+    path: &str,
+    r: Response,
+    accept_encoding: Option<&str>,
+    if_none_match: Option<&str>,
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let p = prepared(path, &r.body);
+    let mut headers = r.headers;
+    let gz = p.gzip.as_ref().filter(|_| accepts_gzip(accept_encoding));
+    let tag = match gz {
+        Some(_) => format!("\"{}-gz\"", p.tag),
+        None => format!("\"{}\"", p.tag),
+    };
+    headers.push(("etag".into(), tag));
+    if p.gzip.is_some() {
+        headers.push(("vary".into(), "Accept-Encoding".into()));
+    }
+    if not_modified(if_none_match, &p.tag) {
+        headers.retain(|(k, _)| k != "content-type");
+        return (304, headers, Vec::new());
+    }
+    match gz {
+        Some(g) => {
+            headers.push(("content-encoding".into(), "gzip".into()));
+            (r.status, headers, g.clone())
+        }
+        None => (r.status, headers, r.body.into_bytes()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gzip_round_trips_and_is_smaller() {
+        let r = super::asset("/app.js", false).unwrap();
+        let body = r.body.clone();
+        let (status, headers, bytes) = super::finish("/app.js", r, Some("gzip, deflate, br"), None);
+        assert_eq!(status, 200);
+        let h = |k: &str| headers.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(h("content-encoding").as_deref(), Some("gzip"));
+        assert_eq!(h("vary").as_deref(), Some("Accept-Encoding"));
+        assert!(
+            bytes.len() * 2 < body.len(),
+            "{} of {}",
+            bytes.len(),
+            body.len()
+        );
+        assert_eq!(&bytes[..3], &[0x1f, 0x8b, 8]);
+        let n = bytes.len();
+        let plain = miniz_oxide::inflate::decompress_to_vec(&bytes[10..n - 8]).unwrap();
+        assert_eq!(plain, body.as_bytes());
+        assert_eq!(
+            bytes[n - 8..n - 4],
+            crc32fast::hash(body.as_bytes()).to_le_bytes()
+        );
+        assert_eq!(bytes[n - 4..], (body.len() as u32).to_le_bytes());
+    }
+
+    #[test]
+    fn accept_encoding_and_if_none_match() {
+        use super::{accepts_gzip as a, not_modified as nm};
+        assert!(a(Some("gzip")));
+        assert!(a(Some("deflate, GZIP;q=0.5")));
+        assert!(a(Some("br;q=1.0, *;q=0.1")));
+        assert!(!a(None));
+        assert!(!a(Some("identity")));
+        assert!(!a(Some("br")));
+        assert!(!a(Some("gzip;q=0")));
+        assert!(!a(Some("gzip; q=0.0, *")));
+        assert!(!a(Some("*;q=0")));
+        assert!(nm(Some("\"abc\""), "abc"));
+        assert!(nm(Some("\"x\", W/\"abc-gz\""), "abc"));
+        assert!(nm(Some("*"), "abc"));
+        assert!(!nm(Some("\"abcd\""), "abc"));
+        assert!(!nm(Some("abc"), "abc"));
+        assert!(!nm(None, "abc"));
+    }
+
     #[test]
     fn icons_are_pngs_of_the_named_size() {
         for (path, size) in [
