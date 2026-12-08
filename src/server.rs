@@ -12,7 +12,7 @@ use crate::api::{Api, Request, Response, query_param, same_origin, session_token
 use crate::store::{FeedEvent, Store, User};
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full, Limited, StreamBody};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -651,15 +651,15 @@ async fn download_thumb(app: Arc<App>, r: Request) -> HyperResponse {
     else {
         return err(404, "not found");
     };
-    let bytes = match files.path(&key) {
-        Some(p) => tokio::fs::read(p).await,
-        None => return err(404, "not found"),
-    };
-    let bytes = match bytes {
+    let bytes = match files.read_small(&key, crate::files::MAX_THUMB).await {
         Ok(b) => b,
-        Err(e) => {
-            eprintln!("preview of file {id} missing on disk: {e}");
+        Err(crate::files::ReadError::Missing(e)) => {
+            eprintln!("preview of file {id} missing: {e}");
             return err(404, "not found");
+        }
+        Err(crate::files::ReadError::Failed(e)) => {
+            eprintln!("preview of file {id}: {e}");
+            return err(502, "file storage unavailable");
         }
     };
     hyper::Response::builder()
@@ -715,9 +715,6 @@ async fn download(
         size,
         ..
     } = info;
-    let Some(path) = files.path(&key) else {
-        return err(404, "not found");
-    };
     let size = u64::try_from(size).unwrap_or(0);
     let etag = format!("\"f{id}-{size}\"");
     // If-Range with anything but our ETag (a date, an old tag): whole file.
@@ -737,39 +734,23 @@ async fn download(
             return resp;
         }
     };
-    let mut file = match tokio::fs::File::open(&path).await {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("file {id} missing on disk: {e}");
+    let body = match files.read(&key, size, start, len).await {
+        Ok(b) => b,
+        Err(crate::files::ReadError::Missing(e)) => {
+            eprintln!("file {id} missing: {e}");
             return err(404, "not found");
         }
-    };
-    if start > 0 {
-        use tokio::io::AsyncSeekExt;
-        if let Err(e) = file.seek(std::io::SeekFrom::Start(start)).await {
-            eprintln!("file {id} seek: {e}");
-            return err(500, "internal error");
+        Err(crate::files::ReadError::Failed(e)) => {
+            eprintln!("file {id}: {e}");
+            return err(502, "file storage unavailable");
         }
-    }
+    };
     let inline = crate::files::inline_type(&mime);
     let ctype = if inline {
         mime.as_str()
     } else {
         "application/octet-stream"
     };
-    let body = tokio::io::AsyncReadExt::take(file, len);
-    let stream = futures_util::stream::unfold(body, |mut f| async move {
-        use tokio::io::AsyncReadExt;
-        let mut buf = vec![0u8; 64 * 1024];
-        match f.read(&mut buf).await {
-            Ok(0) => None,
-            Ok(n) => {
-                buf.truncate(n);
-                Some((Ok(hyper::body::Frame::data(Bytes::from(buf))), f))
-            }
-            Err(e) => Some((Err(e), f)),
-        }
-    });
     let mut b = hyper::Response::builder()
         .status(status)
         .header("content-type", ctype)
@@ -790,7 +771,7 @@ async fn download(
     .header("content-security-policy", "default-src 'none'; sandbox")
     .header("cross-origin-resource-policy", "same-origin")
     .header("cache-control", "private, max-age=3600")
-    .body(BodyExt::boxed(StreamBody::new(stream)))
+    .body(body)
     .unwrap_or_else(|_| build(Response::error(500, "internal error")))
 }
 

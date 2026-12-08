@@ -7,7 +7,7 @@ message limits, single sign-on included.
 > messages, threads, reactions, editing and deleting, mentions, unread counts
 > kept on the server, search that works for Korean, file attachments,
 > company-account sign-in (OpenID Connect), browser notifications (Web Push),
-> a resumable event stream and a web client. Not yet: S3 storage for files.
+> a resumable event stream and a web client.
 >
 > Files can also be sent **directly**, browser to browser (WebRTC): the
 > server stores only the name and size, so large files cost it no disk or
@@ -63,6 +63,25 @@ sign in), set a password, add people, and an audit log of all of it
 An admin cannot change or turn off their own account. Everyone can change
 their own password (**Password**; `POST /api/me/password` with `current`
 and `new`), which signs out their other sessions.
+
+## Files in an S3 bucket
+
+    TEBEKTALK_S3_ACCESS_KEY=… TEBEKTALK_S3_SECRET_KEY=… \
+    target/release/tebektalk serve … --s3 https://s3.example.com/BUCKET/PREFIX [--s3-region us-east-1]
+
+Uploaded files and previews then go to the bucket (any S3-compatible store
+with path-style addressing: AWS S3, [Girnel](https://github.com/EchoNull0/girnel),
+MinIO, …) as `PREFIX/ab/KEY`. An upload is kept in `DATA/files/tmp` until the
+bucket has it; downloads, byte ranges included, are passed through from the
+bucket. At start the server writes, reads and deletes a small object
+(`PREFIX/.tebektalk-check`), so wrong keys or a missing bucket stop it
+there. The keys need to put, get and delete objects. Plain `http://` is
+allowed only for a bucket on this machine.
+
+Files stored on disk before are not moved: copy `DATA/files/ab/KEY` to
+`PREFIX/ab/KEY` (e.g. `aws s3 sync DATA/files s3://BUCKET/PREFIX --exclude 'tmp/*'`).
+A backup then holds only the database; back the bucket up on its side
+(versioning, replication).
 
 ## Backups
 
@@ -132,7 +151,7 @@ e-mail, else by user name. Or give one a password:
   the message, with byte ranges for seeking and resuming. Only PNG, JPEG,
   GIF and WebP images, MP4 and WebM video, and MP3, M4A, Ogg, WebM and WAV
   audio are shown or played inline; everything else is a download. Files
-  live under `DATA/files`.
+  live under `DATA/files`, or in a bucket (below).
 - Picture previews: for a large PNG, JPEG or WebP picture, the sender's
   browser makes a preview (at most 640×480 and 128 KB) and stores it with
   `POST /api/thumbs/ID?w=W&h=H` before posting, so phones load the preview

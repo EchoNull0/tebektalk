@@ -13,6 +13,7 @@ pub mod limit;
 pub mod mail;
 pub mod oidc;
 pub mod proxy;
+pub mod s3;
 pub mod server;
 pub mod signal;
 pub mod store;

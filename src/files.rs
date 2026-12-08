@@ -1,13 +1,17 @@
-//! Uploaded files on local disk.
+//! Uploaded files, on local disk or in an S3-compatible bucket.
 //!
-//! Each file is stored once under a random key (`DIR/ab/abcdef…`), written to
-//! `DIR/tmp` first and renamed into place when complete, so a half-written
-//! upload is never visible. The database maps message attachments to keys.
+//! Each file is stored once under a random key (`DIR/ab/abcdef…`, or
+//! `PREFIX/ab/abcdef…` in a bucket). An upload is written to `DIR/tmp` first
+//! and moved into place (renamed, or sent to the bucket) only when complete,
+//! so a half-written upload is never visible. The database maps message
+//! attachments to keys.
 
 use crate::util::random_token;
 use futures_util::StreamExt;
+use http_body_util::BodyExt;
 use http_body_util::BodyStream;
-use hyper::body::Incoming;
+use hyper::body::{Bytes, Incoming};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 
@@ -27,6 +31,8 @@ pub fn thumb_type(mime: &str) -> bool {
 #[derive(Debug)]
 pub struct Files {
     dir: PathBuf,
+    /// Where finished files go instead of `dir`.
+    bucket: Option<crate::s3::Bucket>,
     pub max_upload: u64,
 }
 
@@ -36,6 +42,17 @@ pub enum UploadError {
     Empty,
     Io(String),
 }
+
+/// Why stored bytes could not be read.
+#[derive(Debug, PartialEq)]
+pub enum ReadError {
+    /// Not there (deleted meanwhile, or lost).
+    Missing(String),
+    /// The bucket did not answer as it should.
+    Failed(String),
+}
+
+pub type Body = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
 
 fn valid_key(key: &str) -> bool {
     key.len() >= 16
@@ -55,21 +72,56 @@ impl Files {
         }
         Ok(Files {
             dir: dir.to_path_buf(),
+            bucket: None,
             max_upload,
         })
     }
 
+    /// Finished files go to `bucket`; `dir` holds only uploads in progress.
+    pub fn with_bucket(
+        dir: &Path,
+        max_upload: u64,
+        bucket: crate::s3::Bucket,
+    ) -> std::io::Result<Files> {
+        let mut f = Files::new(dir, max_upload)?;
+        f.bucket = Some(bucket);
+        Ok(f)
+    }
+
+    pub fn bucket(&self) -> Option<&crate::s3::Bucket> {
+        self.bucket.as_ref()
+    }
+
+    /// The file on local disk (none for a bad key).
     pub fn path(&self, key: &str) -> Option<PathBuf> {
         valid_key(key).then(|| self.dir.join(&key[..2]).join(key))
     }
 
+    /// Deletes a stored file. From a bucket in the background: callers hold
+    /// the database and must not wait on the network.
     pub fn remove(&self, key: &str) {
-        if let Some(p) = self.path(key) {
-            let _ = std::fs::remove_file(p);
+        if !valid_key(key) {
+            return;
         }
+        let Some(bucket) = &self.bucket else {
+            if let Some(p) = self.path(key) {
+                let _ = std::fs::remove_file(p);
+            }
+            return;
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            eprintln!("file {key} left in the bucket: no runtime to delete it");
+            return;
+        };
+        let (bucket, key) = (bucket.clone(), key.to_string());
+        rt.spawn(async move {
+            if let Err(e) = bucket.delete(&key).await {
+                eprintln!("file {key} left in the bucket: {e}");
+            }
+        });
     }
 
-    /// Streams a request body to disk. Returns the new key and the size.
+    /// Streams a request body to storage. Returns the new key and the size.
     pub async fn receive(&self, body: Incoming) -> Result<(String, u64), UploadError> {
         self.receive_max(body, self.max_upload).await
     }
@@ -83,13 +135,18 @@ impl Files {
         let key = random_token();
         let tmp = self.dir.join("tmp").join(&key);
         let r = self.write(body, &tmp, max).await;
-        let size = match r {
-            Ok(n) => n,
+        let (size, sha256) = match r {
+            Ok(x) => x,
             Err(e) => {
                 let _ = tokio::fs::remove_file(&tmp).await;
                 return Err(e);
             }
         };
+        if let Some(bucket) = &self.bucket {
+            let put = bucket.put_file(&key, &tmp, size, &sha256).await;
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return put.map(|()| (key, size)).map_err(UploadError::Io);
+        }
         let dest = self.path(&key).ok_or(UploadError::Io("bad key".into()))?;
         let io = |e: std::io::Error| UploadError::Io(e.to_string());
         let moved = async {
@@ -104,11 +161,18 @@ impl Files {
         Ok((key, size))
     }
 
-    async fn write(&self, body: Incoming, tmp: &Path, max: u64) -> Result<u64, UploadError> {
+    /// The size and hex SHA-256 of what was written.
+    async fn write(
+        &self,
+        body: Incoming,
+        tmp: &Path,
+        max: u64,
+    ) -> Result<(u64, String), UploadError> {
         let io = |e: std::io::Error| UploadError::Io(e.to_string());
         let mut f = tokio::fs::File::create(tmp).await.map_err(io)?;
         let mut stream = BodyStream::new(body);
         let mut size: u64 = 0;
+        let mut hash = Sha256::new();
         while let Some(frame) = stream.next().await {
             let frame = frame.map_err(|e| UploadError::Io(e.to_string()))?;
             let Ok(data) = frame.into_data() else {
@@ -118,14 +182,88 @@ impl Files {
             if size > max {
                 return Err(UploadError::TooLarge);
             }
+            hash.update(&data);
             f.write_all(&data).await.map_err(io)?;
         }
         if size == 0 {
             return Err(UploadError::Empty);
         }
-        // Acknowledged only once durable, like messages.
-        f.sync_all().await.map_err(io)?;
-        Ok(size)
+        if self.bucket.is_none() {
+            // Acknowledged only once durable, like messages. (A bucket
+            // answers the upload only once it has the object.)
+            f.sync_all().await.map_err(io)?;
+        } else {
+            f.flush().await.map_err(io)?;
+        }
+        let sha: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        Ok((size, sha))
+    }
+
+    /// `len` bytes of a stored file of `size` bytes, from `start`.
+    pub async fn read(
+        &self,
+        key: &str,
+        size: u64,
+        start: u64,
+        len: u64,
+    ) -> Result<Body, ReadError> {
+        if !valid_key(key) {
+            return Err(ReadError::Missing("bad key".into()));
+        }
+        if let Some(bucket) = &self.bucket {
+            let range = (start > 0 || len < size).then(|| (start, start + len - 1));
+            return match bucket.get(key, range, len).await {
+                Ok(body) => Ok(body.map_err(std::io::Error::other).boxed()),
+                Err(crate::s3::GetError::NotFound) => {
+                    Err(ReadError::Missing("not in the bucket".into()))
+                }
+                Err(crate::s3::GetError::Failed(e)) => Err(ReadError::Failed(e)),
+            };
+        }
+        let path = self.path(key).ok_or(ReadError::Missing("bad key".into()))?;
+        let mut file = tokio::fs::File::open(&path)
+            .await
+            .map_err(|e| ReadError::Missing(e.to_string()))?;
+        if start > 0 {
+            use tokio::io::AsyncSeekExt;
+            file.seek(std::io::SeekFrom::Start(start))
+                .await
+                .map_err(|e| ReadError::Failed(e.to_string()))?;
+        }
+        let body = tokio::io::AsyncReadExt::take(file, len);
+        let stream = futures_util::stream::unfold(body, |mut f| async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = vec![0u8; 64 * 1024];
+            match f.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => {
+                    buf.truncate(n);
+                    Some((Ok(hyper::body::Frame::data(Bytes::from(buf))), f))
+                }
+                Err(e) => Some((Err(e), f)),
+            }
+        });
+        Ok(BodyExt::boxed(http_body_util::StreamBody::new(stream)))
+    }
+
+    /// A whole small stored file (previews), at most `max` bytes.
+    pub async fn read_small(&self, key: &str, max: u64) -> Result<Vec<u8>, ReadError> {
+        if !valid_key(key) {
+            return Err(ReadError::Missing("bad key".into()));
+        }
+        if let Some(bucket) = &self.bucket {
+            return bucket
+                .get_all(key, usize::try_from(max).unwrap_or(usize::MAX))
+                .await
+                .map_err(|e| match e {
+                    crate::s3::GetError::NotFound => ReadError::Missing("not in the bucket".into()),
+                    crate::s3::GetError::Failed(e) => ReadError::Failed(e),
+                });
+        }
+        let path = self.path(key).ok_or(ReadError::Missing("bad key".into()))?;
+        tokio::fs::read(path)
+            .await
+            .map_err(|e| ReadError::Missing(e.to_string()))
     }
 }
 

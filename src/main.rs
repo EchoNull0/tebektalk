@@ -11,6 +11,9 @@ const USAGE: &str = "usage:
                   [--stun UDP-ADDR] [--ice-servers JSON]
                   [--turn URLS [--turn-ttl SECONDS]]   (short-lived credentials signed
                       with TEBEKTALK_TURN_SECRET, coturn use-auth-secret; ttl 12 hours)
+                  [--s3 https://HOST/BUCKET[/PREFIX] [--s3-region REGION]]
+                      (files in an S3-compatible bucket; keys in
+                       TEBEKTALK_S3_ACCESS_KEY and TEBEKTALK_S3_SECRET_KEY)
                   [--avatar-kit DIR]   (face tracking for avatars; tools/fetch-avatar-kit.sh)
                   [--inquiry-email TO --inquiry-from FROM [--inquiry-scenario FILE]
                    [--widget-origins ORIGINS]]   (SMTP server in TEBEKTALK_SMTP)
@@ -61,10 +64,31 @@ fn open_store(args: &[String]) -> Arc<Store> {
         }
         None => tebektalk::files::DEFAULT_MAX_UPLOAD,
     };
-    let files = tebektalk::files::Files::new(&dir.join("files"), max)
-        .unwrap_or_else(|e| die(&format!("{}: {e}", dir.join("files").display())));
+    let files = match bucket(args) {
+        Some(b) => tebektalk::files::Files::with_bucket(&dir.join("files"), max, b),
+        None => tebektalk::files::Files::new(&dir.join("files"), max),
+    }
+    .unwrap_or_else(|e| die(&format!("{}: {e}", dir.join("files").display())));
     store.set_files(files);
     Arc::new(store)
+}
+
+/// `--s3 URL [--s3-region REGION]`: uploaded files go to an S3-compatible
+/// bucket, with the keys in TEBEKTALK_S3_ACCESS_KEY and TEBEKTALK_S3_SECRET_KEY
+/// (kept off the command line).
+fn bucket(args: &[String]) -> Option<tebektalk::s3::Bucket> {
+    let url = opt(args, "--s3")?;
+    let region = opt(args, "--s3-region").unwrap_or_else(|| "us-east-1".into());
+    let env =
+        |name: &str| std::env::var(name).unwrap_or_else(|_| die(&format!("--s3: set {name}")));
+    let b = tebektalk::s3::Bucket::new(
+        &url,
+        &region,
+        &env("TEBEKTALK_S3_ACCESS_KEY"),
+        &env("TEBEKTALK_S3_SECRET_KEY"),
+    )
+    .unwrap_or_else(|e| die(&format!("--s3: {e}")));
+    Some(b)
 }
 
 /// Website inquiries: `--inquiry-email TO` turns them on (mailed to TO,
@@ -391,6 +415,21 @@ fn main() {
             let push = setup_push(&args, &app, &store);
             let rt = tokio::runtime::Runtime::new().unwrap_or_else(|e| die(&e.to_string()));
             rt.block_on(async {
+                if let Some(b) = store.files().and_then(|f| f.bucket()) {
+                    b.check()
+                        .await
+                        .unwrap_or_else(|e| die(&format!("--s3 {}: {e}", b.display())));
+                    println!("files go to {}", b.display());
+                    let local = std::fs::read_dir(data_dir(&args).join("files"))
+                        .map(|rd| rd.flatten().filter(|e| e.file_name() != "tmp").count())
+                        .unwrap_or(0);
+                    if local > 0 {
+                        eprintln!(
+                            "warning: files stored on disk before --s3 are not served; copy \
+                             DATA/files/*/* to the same ab/KEY names under the bucket prefix"
+                        );
+                    }
+                }
                 let listener = tokio::net::TcpListener::bind(&listen)
                     .await
                     .unwrap_or_else(|e| die(&format!("{listen}: {e}")));
