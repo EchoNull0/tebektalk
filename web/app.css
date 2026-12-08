@@ -26,7 +26,8 @@ a.button { display: block; text-align: center; padding: .45em .8em; border: 1px 
 #sidebar input, #sidebar select { width: 100%; }
 #sidebar .inline { font-size: .9em; }
 .conn { font-size: .85em; color: #e6b450; margin: .3em 0; min-height: 1em; }
-#channel { display: grid; grid-template-rows: auto 1fr auto; min-height: 0; }
+#channel { display: grid; grid-template-rows: auto 1fr auto auto; min-height: 0; }
+.typing { margin: 0 1em; min-height: 1.3em; color: #6b717c; font-size: .8em; font-style: italic; }
 #channel > header { display: flex; align-items: baseline; gap: .8em; padding: .6em 1em; border-bottom: 1px solid #e3e5e8; }
 #channel h1 { font-size: 1.1em; margin: 0; }
 #channel-members { color: #6b717c; font-size: .9em; }

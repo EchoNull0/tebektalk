@@ -115,6 +115,11 @@ e-mail, else by user name. Or give one a password:
 - `POST /api/channels/ID/read` (`{"message_id"}`) moves your read position
   forward; `/api/state` gives `unread` and `mentions` per channel, and your
   other devices get a `read_updated` event.
+- `POST /api/channels/ID/typing` while writing: the other members with the
+  chat open get `{"type": "typing", "channel_id", "user_id"}` on their
+  stream. Never stored; at most one per person and chat every 2 seconds is
+  passed on (the web client sends one every 3 and shows it for 6), and none
+  in channels of 100 members or more.
 - `GET /api/search?q=…` (`channel`, `before`, `limit` optional): messages
   containing every word of the query, newest first, from channels you may
   read. Any part of a word of two or more characters is found, so `서버`

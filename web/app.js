@@ -243,6 +243,7 @@ function connect() {
     if (ev.type === "signed_out") { showLogin(); return; }
     if (ev.type === "signal") { onSignal(ev); return; }
     if (ev.type === "call_signal") { if (window.Call) window.Call.onSignal(ev); return; }
+    if (ev.type === "typing") { onTyping(ev); return; }
     if (ev.type !== "event") return;
     if (ev.seq <= S.seq) return; // already applied
     apply(ev);
@@ -263,6 +264,9 @@ function apply(ev) {
   const d = ev.data;
   switch (ev.kind) {
     case "message_posted":
+      // Their message is here: they are no longer writing it.
+      typingBoard.clear(d.channel_id, d.user_id);
+      if (d.channel_id === S.current) renderTyping();
       if (d.thread_root) addReply(d); else addMessages(d.channel_id, [d]);
       break;
     case "message_updated": updateMessage(d); break;
@@ -418,6 +422,7 @@ async function openChannel(id) {
   S.current = id;
   renderSidebar();
   renderHeader();
+  renderTyping();
   $("messages").replaceChildren();
   $("older").hidden = true;
   if (id == null) return;
@@ -728,6 +733,30 @@ $("join").addEventListener("click", async () => {
   renderHeader();
 });
 
+// ---------- who is typing ----------
+
+const typingBoard = Typing.board();
+let typingTimer = null;
+
+function onTyping(ev) {
+  if (ev.user_id === S.me.id) return;
+  typingBoard.seen(ev.channel_id, ev.user_id);
+  if (ev.channel_id === S.current) renderTyping();
+}
+
+// The line under the open chat's messages, redrawn when someone's note runs out.
+function renderTyping() {
+  clearTimeout(typingTimer);
+  const names = typingBoard.who(S.current).map(userName);
+  $("typing").textContent = Typing.text(names);
+  const next = typingBoard.next(S.current);
+  if (next != null) typingTimer = setTimeout(renderTyping, Math.max(0, next - Date.now()) + 50);
+}
+
+const typingNotes = Typing.notifier((channel) => {
+  api("POST", `/api/channels/${channel}/typing`, {}).catch(() => { /* only a hint */ });
+});
+
 // ---------- sending ----------
 
 function newNonce() {
@@ -828,6 +857,7 @@ function compose(form, input, list, scroller, target) {
     const isDirect = chosen.length > 0 && (direct.checked || mustBeDirect());
     const files = chosen.map((file) => ({ file, id: null, direct: isDirect }));
     input.value = "";
+    typingNotes.sent(t.channel);
     chosen = [];
     direct.checked = false;
     showChosen();
@@ -841,6 +871,10 @@ function compose(form, input, list, scroller, target) {
   });
   input.addEventListener("keydown", (ev) => {
     if (isSendKey(ev)) { ev.preventDefault(); form.requestSubmit(); }
+  });
+  input.addEventListener("input", () => {
+    const t = target();
+    if (t) typingNotes.input(t.channel, input.value);
   });
 }
 

@@ -103,6 +103,7 @@ pub struct Api {
     pub store: Arc<Store>,
     pub limiter: crate::limit::Limiter,
     pub signals: crate::limit::SignalLimiter,
+    pub typing: crate::limit::TypingLimiter,
     pub hub: Arc<crate::signal::Hub>,
     /// Website inquiries, when enabled (`--inquiries`).
     pub inquiry: std::sync::OnceLock<Inquiry>,
@@ -340,6 +341,21 @@ impl Api {
                 self.store
                     .mark_read(&user, parse_id(id), mid)
                     .map(|p| (200, p))
+            }
+            // "… is typing": passed on to the members' open streams, never
+            // stored. Too-frequent notes are accepted and dropped.
+            (["api", "channels", id, "typing"], "POST") => {
+                let id = parse_id(id);
+                self.store.typing_peers(&user, id).map(|peers| {
+                    if self.typing.allow(user.id, id) {
+                        let msg = json!({"type": "typing", "channel_id": id, "user_id": user.id})
+                            .to_string();
+                        for p in peers {
+                            self.hub.send(p, &msg);
+                        }
+                    }
+                    (200, json!({}))
+                })
             }
             (["api", "channels", id, "notify"], "POST") => {
                 let level = body["notify"].as_str().unwrap_or("");

@@ -50,6 +50,7 @@ impl App {
                 store,
                 limiter: crate::limit::Limiter::default(),
                 signals: crate::limit::SignalLimiter::default(),
+                typing: crate::limit::TypingLimiter::default(),
                 hub: Arc::new(crate::signal::Hub::default()),
                 inquiry: std::sync::OnceLock::new(),
                 oidc: std::sync::OnceLock::new(),

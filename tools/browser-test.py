@@ -209,6 +209,15 @@ try:
         check("markup in a message is shown as text", b.locator("#messages img, #messages b").count() == 0
               and b.title() != "pwned")
 
+        # "… is typing": shown to ben while ana writes, gone when it is sent
+        a.type("#compose", "writing")
+        expect(b.locator("#typing")).to_have_text("Ana Kim is typing…", timeout=T)
+        check("the other side sees who is typing", a.locator("#typing").inner_text() == "")
+        a.press("#compose", "Enter")
+        expect(b.locator("#messages .body", has_text="writing")).to_be_visible(timeout=T)
+        expect(b.locator("#typing")).to_have_text("", timeout=T)
+        check("typing line clears when the message arrives", True)
+
         # DM: ana opens one with ben; it appears in ben's list
         a.select_option("#new-dm-user", label="Ben Lee")
         a.click("#new-dm button[type=submit]")

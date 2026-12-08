@@ -1,5 +1,5 @@
 //! Failed sign-in limits, per client address and per account name, and a
-//! rate limit on WebRTC signals per person.
+//! rate limits on WebRTC signals and typing notes per person.
 //!
 //! The address limit is the tight one (password guessing from one place).
 //! The name limit is looser: it slows guessing spread across many addresses,
@@ -129,6 +129,39 @@ impl SignalLimiter {
     }
 }
 
+/// Typing notes closer together than this, per person and chat, are dropped.
+pub const TYPING_EVERY: Duration = Duration::from_secs(2);
+
+/// "… is typing" notes (src/api.rs). Each goes to every open stream of every
+/// member of the chat, so one person gets at most one per chat per
+/// TYPING_EVERY; the rest are accepted and dropped, as the next one would
+/// say the same.
+#[derive(Default)]
+pub struct TypingLimiter {
+    last: Mutex<HashMap<(i64, i64), Instant>>,
+}
+
+impl TypingLimiter {
+    /// Whether a note from `user` in `channel` goes out now.
+    pub fn allow(&self, user: i64, channel: i64) -> bool {
+        self.allow_at(user, channel, Instant::now())
+    }
+
+    fn allow_at(&self, user: i64, channel: i64, now: Instant) -> bool {
+        let mut m = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        if m.len() >= MAX_ENTRIES {
+            m.retain(|_, at| now.saturating_duration_since(*at) < TYPING_EVERY);
+        }
+        match m.get(&(user, channel)) {
+            Some(at) if now.saturating_duration_since(*at) < TYPING_EVERY => false,
+            _ => {
+                m.insert((user, channel), now);
+                true
+            }
+        }
+    }
+}
+
 fn refill(tokens: f64, at: Instant, now: Instant) -> f64 {
     (tokens + now.saturating_duration_since(at).as_secs_f64() * SIGNAL_RATE).min(SIGNAL_BURST)
 }
@@ -159,6 +192,20 @@ mod tests {
             assert!(l.take_at(1, t2).is_ok());
         }
         assert!(l.take_at(1, t2).is_err());
+    }
+
+    #[test]
+    fn typing_once_per_chat_per_interval() {
+        let l = TypingLimiter::default();
+        let t0 = Instant::now();
+        assert!(l.allow_at(1, 10, t0));
+        assert!(!l.allow_at(1, 10, t0 + TYPING_EVERY / 2));
+        // another chat, another person: their own
+        assert!(l.allow_at(1, 11, t0));
+        assert!(l.allow_at(2, 10, t0));
+        // a dropped note does not push the next one back
+        assert!(l.allow_at(1, 10, t0 + TYPING_EVERY));
+        assert!(!l.allow_at(1, 10, t0 + TYPING_EVERY + TYPING_EVERY / 2));
     }
 
     #[test]

@@ -34,6 +34,8 @@ pub const MAX_DM_MEMBERS: usize = 8;
 pub const MAX_REACTIONS: usize = 24;
 pub const MAX_THREAD_REPLIES: usize = 1000;
 pub const MAX_FILES_PER_MESSAGE: usize = 10;
+/// Channels with this many members or more show no "… is typing".
+pub const TYPING_MAX_MEMBERS: usize = 100;
 /// Largest width or height a picture with a preview may claim.
 pub const MAX_IMAGE_SIDE: i64 = 100_000;
 /// Largest file offered peer to peer (the bytes never reach the server; the
@@ -1301,6 +1303,32 @@ impl Store {
         let seq = emit(&tx, "read_updated", None, Some(actor.id), false, &pos)?;
         self.committed(tx, Some(seq))?;
         Ok(pos)
+    }
+
+    /// The other members of a channel the actor is in, for a typing note;
+    /// none in a channel over `TYPING_MAX_MEMBERS`, where such notes would
+    /// be noise (and costly to pass on).
+    pub fn typing_peers(&self, actor: &User, channel_id: i64) -> Result<Vec<i64>> {
+        let c = self.read()?;
+        channel_kind(&c, channel_id)?;
+        if !is_member(&c, channel_id, actor.id)? {
+            return Err(Error::NotFound);
+        }
+        let mut st = c.prepare(
+            "SELECT user_id FROM members WHERE channel_id = ?1 AND user_id != ?2 LIMIT ?3",
+        )?;
+        let peers = st
+            .query_map(
+                params![channel_id, actor.id, TYPING_MAX_MEMBERS as i64 - 1],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        // The actor plus TYPING_MAX_MEMBERS - 1 others: too many.
+        Ok(if peers.len() >= TYPING_MAX_MEMBERS - 1 {
+            Vec::new()
+        } else {
+            peers
+        })
     }
 
     /// Sets how the actor is notified of messages in a channel: `default`,

@@ -14,6 +14,7 @@ const AVATAR_JS: &str = include_str!("../web/avatar.js");
 const CAPTIONS_JS: &str = include_str!("../web/captions.js");
 const VOICE_JS: &str = include_str!("../web/voice.js");
 const THUMB_JS: &str = include_str!("../web/thumb.js");
+const TYPING_JS: &str = include_str!("../web/typing.js");
 const MANIFEST: &str = include_str!("../web/manifest.webmanifest");
 
 /// App and notification icons (drawn by tools/make-icons.py).
@@ -104,6 +105,7 @@ pub fn asset(path: &str, wasm: bool) -> Option<Response> {
         "/captions.js" => (CAPTIONS_JS, "text/javascript; charset=utf-8", "no-cache"),
         "/voice.js" => (VOICE_JS, "text/javascript; charset=utf-8", "no-cache"),
         "/thumb.js" => (THUMB_JS, "text/javascript; charset=utf-8", "no-cache"),
+        "/typing.js" => (TYPING_JS, "text/javascript; charset=utf-8", "no-cache"),
         // Service worker for notifications; at the root so its scope is the
         // whole site.
         "/sw.js" => (SW_JS, "text/javascript; charset=utf-8", "no-cache"),
@@ -314,6 +316,21 @@ mod tests {
                 assert!(super::icon(path).is_some(), "{path}");
             }
         }
+    }
+
+    #[test]
+    fn every_script_and_style_the_page_names_is_served() {
+        let mut n = 0;
+        let attrs = ["src=\"", "href=\""]
+            .iter()
+            .flat_map(|a| super::INDEX.split(a).skip(1));
+        for part in attrs.filter_map(|p| p.split('"').next()) {
+            if part.ends_with(".js") || part.ends_with(".css") {
+                assert!(super::asset(part, false).is_some(), "{part} not served");
+                n += 1;
+            }
+        }
+        assert!(n >= 11, "found only {n}");
     }
 
     #[test]

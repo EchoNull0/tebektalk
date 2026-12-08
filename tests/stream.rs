@@ -1349,3 +1349,100 @@ async fn a_stream_far_behind_the_live_feed_catches_up_from_the_log() {
             .all(|e| e["kind"] != "message_posted")
     );
 }
+
+#[tokio::test]
+async fn typing_notes_reach_the_other_members_only_and_are_thinned() {
+    let s = start().await;
+    let (ta, tb, tc, ch, _) = three(&s, true).await;
+    let mut wa = connect(&s.addr, &ta, None).await;
+    let mut wb = connect(&s.addr, &tb, None).await;
+    let mut wc = connect(&s.addr, &tc, None).await;
+    for w in [&mut wa, &mut wb, &mut wc] {
+        drain(w, 200).await;
+    }
+    let path = format!("/api/channels/{ch}/typing");
+    let (st, _) = call(&s.addr, &ta, "POST", &path, json!({})).await;
+    assert_eq!(st, 200);
+    let got = drain(&mut wb, 300).await;
+    let notes: Vec<_> = got.iter().filter(|v| v["type"] == "typing").collect();
+    assert_eq!(notes.len(), 1, "{got:?}");
+    assert_eq!(notes[0]["channel_id"], ch);
+    assert!(notes[0]["user_id"].as_i64().is_some());
+    // not to the writer's own streams, not to outsiders
+    assert!(
+        drain(&mut wa, 200)
+            .await
+            .iter()
+            .all(|v| v["type"] != "typing")
+    );
+    assert!(
+        drain(&mut wc, 200)
+            .await
+            .iter()
+            .all(|v| v["type"] != "typing")
+    );
+    // an outsider may not announce typing there (nor learn the channel exists)
+    let (st, _) = call(&s.addr, &tc, "POST", &path, json!({})).await;
+    assert_eq!(st, 404);
+    assert!(
+        drain(&mut wb, 200)
+            .await
+            .iter()
+            .all(|v| v["type"] != "typing")
+    );
+    // a second note right away is accepted but not passed on
+    let (st, _) = call(&s.addr, &ta, "POST", &path, json!({})).await;
+    assert_eq!(st, 200);
+    assert!(
+        drain(&mut wb, 300)
+            .await
+            .iter()
+            .all(|v| v["type"] != "typing")
+    );
+    // nothing was stored: a fresh stream from the start sees no note
+    let mut again = connect(&s.addr, &tb, Some(0)).await;
+    assert!(
+        drain(&mut again, 300)
+            .await
+            .iter()
+            .all(|v| v["type"] != "typing")
+    );
+    // after the interval, the next one goes out again
+    tokio::time::sleep(tebektalk::limit::TYPING_EVERY).await;
+    call(&s.addr, &ta, "POST", &path, json!({})).await;
+    assert!(
+        drain(&mut wb, 300)
+            .await
+            .iter()
+            .any(|v| v["type"] == "typing")
+    );
+}
+
+#[test]
+fn no_typing_notes_in_large_channels() {
+    use tebektalk::store::TYPING_MAX_MEMBERS;
+    let s = Store::open_in_memory().unwrap();
+    let people: Vec<_> = (0..TYPING_MAX_MEMBERS)
+        .map(|i| {
+            s.create_user(&format!("p{i}"), "", "x", Role::Member)
+                .unwrap()
+        })
+        .collect();
+    let ch = s.create_channel(&people[0], "big", false).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    for p in &people[1..TYPING_MAX_MEMBERS - 1] {
+        s.add_member(&people[0], ch, p.id).unwrap();
+    }
+    // one short of the limit: everyone else hears
+    assert_eq!(
+        s.typing_peers(&people[0], ch).unwrap().len(),
+        TYPING_MAX_MEMBERS - 2
+    );
+    s.add_member(&people[0], ch, people[TYPING_MAX_MEMBERS - 1].id)
+        .unwrap();
+    assert!(s.typing_peers(&people[0], ch).unwrap().is_empty());
+    // still only for members
+    let outsider = s.create_user("out", "", "x", Role::Member).unwrap();
+    assert!(s.typing_peers(&outsider, ch).is_err());
+}
