@@ -209,8 +209,11 @@ try:
         check("markup in a message is shown as text", b.locator("#messages img, #messages b").count() == 0
               and b.title() != "pwned")
 
-        # "… is typing": shown to ben while ana writes, gone when it is sent
-        a.type("#compose", "writing")
+        # "… is typing": shown to ben while ana writes, gone when it is sent.
+        # Typed at a person's pace: the first note may fall within 2 s of the
+        # one from the message just sent, and the server drops it; the next,
+        # 3 s on, goes out.
+        a.type("#compose", "writing", delay=500)
         expect(b.locator("#typing")).to_have_text("Ana Kim is typing…", timeout=T)
         check("the other side sees who is typing", a.locator("#typing").inner_text() == "")
         a.press("#compose", "Enter")
